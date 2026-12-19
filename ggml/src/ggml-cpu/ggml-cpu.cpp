@@ -7,6 +7,9 @@
 #include "amx/amx.h"
 
 #include <cctype>
+#include <fstream>
+#include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -36,6 +39,33 @@
 #    include <sys/sysctl.h>
 #    include <sys/types.h>
 #endif
+
+// Count distinct physical CPU cores (used to size the worker team while the
+// configured thread count is preserved as the arithmetic partition parameter).
+static int ggml_cpu_physical_cores() {
+    static int cached = -1;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        int cores = 0;
+        std::set<std::pair<int,int>> seen;
+        for (int cpu = 0; cpu < 512; ++cpu) {
+            std::ifstream f1("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
+            std::ifstream f2("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+            int pkg = -1, core = -1;
+            if (!(f1 >> pkg) || !(f2 >> core)) continue;
+            if (seen.insert({pkg, core}).second) cores++;
+        }
+        cached = cores;
+    });
+    return cached;
+}
+
+static int ggml_cpu_team_threads(int logical) {
+    if (logical <= 1) return logical;
+    const int phys = ggml_cpu_physical_cores();
+    if (phys > logical) return phys;
+    return logical;
+}
 
 // ggml-backend interface
 
@@ -107,6 +137,7 @@ struct ggml_backend_cpu_context {
     void *              abort_callback_data;
 
     bool                use_ref;  // use reference implementation
+    bool                exact_blas; // bit-exact BLAS orchestration for mul_mat
 };
 
 static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
@@ -132,7 +163,19 @@ static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend
 
     struct ggml_backend_plan_cpu * cpu_plan = new ggml_backend_plan_cpu;
 
-    cpu_plan->cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+    const int logical = cpu_ctx->n_threads;
+    const int team = ggml_cpu_team_threads(logical);
+#ifdef GGML_USE_OPENMP
+    // An externally attached OpenMP threadpool is sized for the configured
+    // thread count; if we run a wider physical team, let ggml_graph_compute
+    // create a disposable pool sized for the team instead.
+    ggml_threadpool_t tp = (team == logical) ? cpu_ctx->threadpool : NULL;
+#else
+    ggml_threadpool_t tp = cpu_ctx->threadpool;
+#endif
+    cpu_plan->cplan = ggml_graph_plan(cgraph, team, tp);
+    cpu_plan->cplan.n_threads_logical = logical;
+    cpu_plan->cplan.exact_blas = cpu_ctx->exact_blas ? 1 : 0;
     cpu_plan->cgraph = *cgraph; // FIXME: deep copy
 
     if (cpu_plan->cplan.work_size > 0) {
@@ -170,7 +213,16 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+    const int logical = cpu_ctx->n_threads;
+    const int team = ggml_cpu_team_threads(logical);
+#ifdef GGML_USE_OPENMP
+    ggml_threadpool_t tp = (team == logical) ? cpu_ctx->threadpool : NULL;
+#else
+    ggml_threadpool_t tp = cpu_ctx->threadpool;
+#endif
+    struct ggml_cplan cplan = ggml_graph_plan(cgraph, team, tp);
+    cplan.n_threads_logical = logical;
+    cplan.exact_blas = cpu_ctx->exact_blas ? 1 : 0;
 
     if (cpu_ctx->work_size < cplan.work_size) {
         delete[] cpu_ctx->work_data;
@@ -230,6 +282,7 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ctx->abort_callback      = NULL;
     ctx->abort_callback_data = NULL;
     ctx->use_ref             = false;
+    ctx->exact_blas          = false;
 
     ggml_backend_t cpu_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cpu_guid(),
@@ -282,6 +335,13 @@ void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref) {
 
     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
     ctx->use_ref = use_ref;
+}
+
+void ggml_backend_cpu_set_exact_blas(ggml_backend_t backend_cpu, int enabled) {
+    GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
+
+    struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
+    ctx->exact_blas = enabled != 0;
 }
 
 // CPU backend - device
@@ -780,6 +840,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;
+    }
+    if (strcmp(name, "ggml_backend_cpu_set_exact_blas") == 0) {
+        return (void *)ggml_backend_cpu_set_exact_blas;
     }
 
     // threadpool - TODO:  move to ggml-base

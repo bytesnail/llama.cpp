@@ -12,9 +12,13 @@
 #include "binary-ops.h"
 #include "vec.h"
 #include "ops.h"
+
+// Use the lightweight atomic barrier in OpenMP builds as well.
+#define GGML_CPU_SPIN_BARRIER
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "exact_blas.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -594,7 +598,7 @@ void ggml_barrier(struct ggml_threadpool * tp) {
         return;
     }
 
-#ifdef GGML_USE_OPENMP
+#if defined(GGML_USE_OPENMP) && !defined(GGML_CPU_SPIN_BARRIER)
     #pragma omp barrier
 #else
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
@@ -611,9 +615,18 @@ void ggml_barrier(struct ggml_threadpool * tp) {
         return;
     }
 
-    // wait for other threads
-    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
-        ggml_thread_cpu_relax();
+    // wait for other threads (adaptive spin to stay responsive under oversubscription)
+    int spin = 0;
+    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == n_passed) {
+        if (++spin < 200000) {
+            ggml_thread_cpu_relax();
+        } else {
+#ifdef __linux__
+            sched_yield();
+#else
+            ggml_thread_cpu_relax();
+#endif
+        }
     }
 
     // exit barrier (full seq-cst fence)
@@ -1370,6 +1383,15 @@ void ggml_compute_forward_mul_mat(
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref && dst->type == GGML_TYPE_F32) {
         ggml_compute_forward_fwht(params, dst);
         return;
+    }
+
+    // Bit-exact OpenBLAS orchestration for ops that the BLAS backend used to claim.
+    if (!params->use_ref && params->exact_blas && ggml_cpu_exact_blas_eligible(dst)) {
+        ggml_cpu_exact_blas_mul_mat(params, dst);
+        return;
+    }
+    if (params->ith == 0) {
+        ggml_cpu_exact_blas_invalidate_activation_cache();
     }
 
     // If tiled is supported, it will execute the full op here and we return
@@ -2913,6 +2935,105 @@ static bool ggml_thread_cpumask_is_valid(const bool * mask) {
     return false;
 }
 
+#if defined(__linux__) && defined(GGML_USE_OPENMP)
+// Bind OpenMP workers to distinct physical cores when the user has not asked
+// for a specific placement. Keeps both SMT siblings in the mask so the kernel
+// can move a worker within its core, matching OMP_PLACES=cores semantics.
+static pthread_once_t ggml_autobind_once = PTHREAD_ONCE_INIT;
+static cpu_set_t    ggml_autobind_cores[256];
+static int          ggml_autobind_ncores = 0;
+static cpu_set_t    ggml_autobind_cpus[256];
+static int          ggml_autobind_ncpus = 0;
+
+static int ggml_autobind_read_int(const char * path, int * out) {
+    FILE * f = fopen(path, "r");
+    if (!f) return 0;
+    int v = 0;
+    int ok = (fscanf(f, "%d", &v) == 1);
+    fclose(f);
+    if (ok) *out = v;
+    return ok;
+}
+
+static void ggml_autobind_init(void) {
+    if (getenv("OMP_PROC_BIND") != NULL) {
+        return;
+    }
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        return;
+    }
+    struct grp { int pkg; int core; int n; int cpu[64]; } groups[512];
+    int ngroups = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        char path[128];
+        int pkg = -1, core = -1;
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
+        int ok1 = ggml_autobind_read_int(path, &pkg);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_id", cpu);
+        int ok2 = ggml_autobind_read_int(path, &core);
+        if (!ok1 || !ok2) {
+            // No topology information: treat each CPU as its own core.
+            pkg = 0;
+            core = cpu;
+        }
+        int gi = -1;
+        for (int i = 0; i < ngroups; ++i) {
+            if (groups[i].pkg == pkg && groups[i].core == core) { gi = i; break; }
+        }
+        if (gi < 0) {
+            if (ngroups >= 512) continue;
+            gi = ngroups++;
+            groups[gi].pkg = pkg;
+            groups[gi].core = core;
+            groups[gi].n = 0;
+        }
+        if (groups[gi].n < 64) {
+            groups[gi].cpu[groups[gi].n++] = cpu;
+        }
+    }
+    for (int i = 0; i < ngroups && i < 256; ++i) {
+        CPU_ZERO(&ggml_autobind_cores[i]);
+        for (int j = 0; j < groups[i].n; ++j) {
+            CPU_SET(groups[i].cpu[j], &ggml_autobind_cores[i]);
+        }
+        ggml_autobind_ncores++;
+    }
+    int max_n = 0;
+    for (int i = 0; i < ngroups; ++i) {
+        if (groups[i].n > max_n) max_n = groups[i].n;
+    }
+    for (int r = 0; r < max_n; ++r) {
+        for (int i = 0; i < ngroups && ggml_autobind_ncpus < 256; ++i) {
+            if (r < groups[i].n) {
+                CPU_ZERO(&ggml_autobind_cpus[ggml_autobind_ncpus]);
+                CPU_SET(groups[i].cpu[r], &ggml_autobind_cpus[ggml_autobind_ncpus]);
+                ggml_autobind_ncpus++;
+            }
+        }
+    }
+}
+
+static void ggml_cpu_autobind_thread(int ith, int nth) {
+    pthread_once(&ggml_autobind_once, ggml_autobind_init);
+    if (ggml_autobind_ncores <= 0) return;
+    if (nth <= ggml_autobind_ncores) {
+        int idx = ith % ggml_autobind_ncores;
+        sched_setaffinity(0, sizeof(cpu_set_t), &ggml_autobind_cores[idx]);
+    } else if (ggml_autobind_ncpus > 0) {
+        int idx = ith % ggml_autobind_ncpus;
+        sched_setaffinity(0, sizeof(cpu_set_t), &ggml_autobind_cpus[idx]);
+    }
+}
+#else
+static void ggml_cpu_autobind_thread(int ith, int nth) {
+    (void) ith;
+    (void) nth;
+}
+#endif
+
 static void ggml_thread_cpumask_next(const bool * global_mask, bool * local_mask, bool strict, int32_t* iter) {
     if (!strict) {
         memcpy(local_mask, global_mask, GGML_MAX_N_THREADS);
@@ -3085,6 +3206,8 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        size_t exact_blas = ggml_cpu_exact_blas_workspace_size(node);
+                        if (exact_blas > cur) cur = exact_blas;
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
@@ -3107,6 +3230,8 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        size_t exact_blas = ggml_cpu_exact_blas_workspace_size(node);
+                        if (exact_blas > cur) cur = exact_blas;
                     } break;
                 case GGML_OP_OUT_PROD:
                     {
@@ -3189,7 +3314,7 @@ struct ggml_cplan ggml_graph_plan(
 
                         // Tiled flash attention scratch (tile sizes defined in common.h)
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding
-                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK)*n_tasks;
+                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK + 7*(int64_t)GGML_FA_SCRATCH_PAD)*n_tasks + 64;
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
@@ -3312,6 +3437,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_params params = {
         /*.ith        =*/ state->ith,
         /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
+        /*.nth_logical=*/ (cplan->n_threads_logical > 0 ? cplan->n_threads_logical : (int) (atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK)),
+        /*.exact_blas =*/ cplan->exact_blas,
         /*.wsize      =*/ cplan->work_size,
         /*.wdata      =*/ cplan->work_data,
         /*.threadpool =*/ tp,
@@ -3586,8 +3713,12 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
+extern void ggml_cpu_mask_epoch_advance(void);
+
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_init();
+    ggml_cpu_mask_epoch_advance();
+    ggml_cpu_exact_blas_epoch_advance();
 
     GGML_ASSERT(cplan);
     GGML_ASSERT(cplan->n_threads > 0);
@@ -3631,6 +3762,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             ggml_thread_apply_priority(threadpool->prio);
             if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
                 ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
+            } else {
+                ggml_cpu_autobind_thread(ith, n_threads);
             }
             ggml_graph_compute_thread(&threadpool->workers[ith]);
         }
@@ -3665,6 +3798,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 enum ggml_status ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads) {
     struct ggml_cplan cplan = ggml_graph_plan(cgraph, n_threads, NULL);
+    cplan.n_threads_logical = n_threads;
 
     cplan.work_data = (uint8_t *)ggml_new_buffer(ctx, cplan.work_size);
 

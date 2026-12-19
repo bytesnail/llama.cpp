@@ -14,6 +14,11 @@ extern "C" {
         uint8_t * work_data; // work buffer, to be allocated by caller before calling to `ggml_graph_compute()`
 
         int n_threads;
+        // configured thread count whose arithmetic partition must be reproduced
+        // (0 means equal to n_threads)
+        int n_threads_logical;
+        // run the bit-exact OpenBLAS orchestration for eligible mul_mat ops
+        int exact_blas;
         struct ggml_threadpool * threadpool;
 
         // abort ggml_graph_compute when true

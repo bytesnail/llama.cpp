@@ -19,6 +19,11 @@ struct ggml_compute_params {
     // ith = thread index, nth = number of threads
     int ith, nth;
 
+    // number of threads whose arithmetic partition must be reproduced
+    // (equals nth unless the backend runs with more physical workers)
+    int nth_logical;
+    int exact_blas;
+
     // work buffer for all threads
     size_t wsize;
     void * wdata;

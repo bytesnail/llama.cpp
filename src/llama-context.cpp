@@ -535,6 +535,20 @@ llama_context::llama_context(
         }
         backends.emplace_back(backend_cpu);
 
+        // Hand BLAS-eligible mul_mat ops to the bit-exact OpenBLAS orchestration
+        // inside ggml-cpu (the BLAS backend no longer claims them).
+        {
+            ggml_backend_dev_t dev_cpu = ggml_backend_get_device(backend_cpu);
+            ggml_backend_reg_t reg_cpu = dev_cpu ? ggml_backend_dev_backend_reg(dev_cpu) : nullptr;
+            if (reg_cpu) {
+                using set_exact_blas_t = void (*)(ggml_backend_t, int);
+                auto set_exact_blas_fn = (set_exact_blas_t) ggml_backend_reg_get_proc_address(reg_cpu, "ggml_backend_cpu_set_exact_blas");
+                if (set_exact_blas_fn) {
+                    set_exact_blas_fn(backend_cpu, 1);
+                }
+            }
+        }
+
         // create a list of the set_n_threads functions in the backends
         for (auto & backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
