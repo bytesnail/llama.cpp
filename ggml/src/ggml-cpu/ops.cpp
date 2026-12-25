@@ -9370,11 +9370,9 @@ static inline void fa_pack_k_f16_avx2(const char * base, int64_t nb1, int64_t ic
     }
     for (int tk = ntk8; tk < kv_tile; ++tk) {
         const char * k_data = base + (ic + tk) * nb1;
-        if (true) {
-            const ggml_fp16_t * k_f16 = (const ggml_fp16_t *) k_data;
-            for (int64_t dk = 0; dk < DK; ++dk) {
-                K_f32[dk * KV + tk] = GGML_CPU_FP16_TO_FP32(k_f16[dk]);
-            }
+        const ggml_fp16_t * k_f16 = (const ggml_fp16_t *) k_data;
+        for (int64_t dk = 0; dk < DK; ++dk) {
+            K_f32[dk * KV + tk] = GGML_CPU_FP16_TO_FP32(k_f16[dk]);
         }
     }
 }
@@ -9436,7 +9434,8 @@ static inline void fa_apply_mask_fast_avx2(float * KQ, int tile_rows, const ggml
     }
 }
 
-#if !defined(__AVX512F__)
+// same condition as the fused softmax block that calls these helpers: FMA is not implied by AVX2 on every compiler
+#if defined(__FMA__) && !defined(__AVX512F__)
 template <int RM, int RN>
 static inline void fa_gemm_uk_zero(float * GGML_RESTRICT C, const float * GGML_RESTRICT A,
                                    const float * GGML_RESTRICT B, int K, int N) {
@@ -9639,9 +9638,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         const uint32_t h = iq2; // head index
         const float slope = (max_bias > 0.0f) ? h < n_head_log2 ? powf(m0, h + 1) : powf(m1, 2*(h - n_head_log2) + 1) : 1.0f;
 
+        // declared for every target: the mask check below reads it outside of the AVX2 guards
+        bool mask_interval_fast = false;
 #if defined(__AVX2__) && defined(__F16C__)
         std::shared_ptr<const MaskIntervalMeta> mask_meta;
-        bool mask_interval_fast = false;
         int32_t mask_union_lo = 0, mask_union_hi = 0;
         if (mask && !bias && !bias_idxs && slope > 0.0f && std::isfinite(slope)) {
             auto meta = mask_interval_lookup(mask, n_kv_cols);
@@ -9743,6 +9743,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             const bool mask_fast = mask && !bias && !bias_idxs && slope > 0.0f && slope <= 1.0f && kv_tile == KV_TILE_SZ && !mask_interval_fast;
 #else
             const bool mask_fast = false;
+            GGML_UNUSED(mask_fast);
 #endif
 
             // skip the tile entirely if all the masks are -inf
@@ -9802,11 +9803,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
-            // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
-            // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
+            // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim). Only the kv_tile valid columns are written: the padded columns of the last tile get -INFINITY in KQ below.
             {
-                const char * k_base = (const char *) k->data + ik2*nbk2 + ik3*nbk3;
 #if defined(__AVX2__) && defined(__F16C__)
+                const char * k_base = (const char *) k->data + ik2*nbk2 + ik3*nbk3;
                 if (kv_rows == nullptr && k_type == GGML_TYPE_F16) {
                     fa_pack_k_f16_avx2(k_base, (int64_t) nbk1, ic, kv_tile, DK, K_f32, KV_TILE_SZ);
                 } else if (kv_rows == nullptr && k_type == GGML_TYPE_F32) {
@@ -9840,6 +9840,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             const bool fused_softmax_fast = mask_interval_fast && kv_tile == KV_TILE_SZ && logit_softcap == 0.0f;
 #else
             const bool fused_softmax_fast = false;
+            GGML_UNUSED(fused_softmax_fast);
 #endif
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(__AVX512F__)
             if (fused_softmax_fast) {
@@ -10223,34 +10224,38 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
-        const int64_t chunk_size = (nek1 + nth - 1) / nth;
+        // The KV split fixes the floating point summation order: it follows the configured thread count, not the size of the worker team.
+        const int nth_split = params->nth_logical > 0 ? params->nth_logical : nth;
+        const int64_t chunk_size = (nek1 + nth_split - 1) / nth_split;
 
         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
         const int64_t partial_size  = 2 + DV;
         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
 
-        const int64_t ic_start = ith * chunk_size;
-        const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+        const int64_t partial_stride = nth_split * partial_size;
 
-        const int64_t partial_stride = nth * partial_size;
-        float *       chunk_partials = partials_base + ith * partial_size;
+        for (int64_t chunk = ith; chunk < nth_split; chunk += nth) {
+            const int64_t ic_start = chunk * chunk_size;
+            const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+            float *       chunk_partials = partials_base + chunk * partial_size;
 
-        if (ic_start < nek1) {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-                    params, dst, q_head, q_head + 1, ic_start, ic_end,
-                    chunk_partials, partial_stride);
-            }
-        } else {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                float * q_partials = chunk_partials + q_head * partial_stride;
-                q_partials[0] = -INFINITY;  // M
-                q_partials[1] = 0.0f;       // S
+            if (ic_start < nek1) {
+                for (int64_t q_head = 0; q_head < neq2; q_head++) {
+                    ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                        params, dst, q_head, q_head + 1, ic_start, ic_end,
+                        chunk_partials, partial_stride);
+                }
+            } else {
+                for (int64_t q_head = 0; q_head < neq2; q_head++) {
+                    float * q_partials = chunk_partials + q_head * partial_stride;
+                    q_partials[0] = -INFINITY;  // M
+                    q_partials[1] = 0.0f;       // S
+                }
             }
         }
 
         ggml_barrier(params->threadpool);
-        ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
+        ggml_flash_attn_ext_reduce_partials(params, dst, nth_split, chunk_size);
     } else {
 
         // total rows in q
@@ -13124,57 +13129,64 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
 
     const int ith = params->ith;
     const int nth = params->nth;
+    // The loss adds the partial sums of the partitions in partition order, so the result depends on their count: partition by the
+    // logical thread count (equals nth unless the backend runs a wider worker team), a thread takes several partitions if the team is smaller.
+    const int nth_part = params->nth_logical > 0 ? params->nth_logical : nth;
+    const int nth_buf  = MAX(nth, nth_part);
 
     float * sums =  (float *) params->wdata;
-    float * st   = ((float *) params->wdata) + nth + ith*nc;
-    float sum_thread = 0.0f;
+    float * st   = ((float *) params->wdata) + nth_buf + ith*nc;
 
-    GGML_ASSERT(params->wsize >= sizeof(float) * (nth + nth * nc));
+    GGML_ASSERT(params->wsize >= sizeof(float) * (nth_buf + nth * nc));
 
-    // rows per thread
-    const int64_t dr = (nr + nth - 1)/nth;
+    // rows per partition
+    const int64_t dr = (nr + nth_part - 1)/nth_part;
 
-    // row range for this thread
-    const int64_t ir0 = dr*ith;
-    const int64_t ir1 = MIN(ir0 + dr, nr);
+    for (int64_t part = ith; part < nth_part; part += nth) {
+        float sum_thread = 0.0f;
 
-    for (int64_t i1 = ir0; i1 < ir1; ++i1) {
-        const float * s0 = (const float *)((const char *) src0->data + i1*src0->nb[1]);
-        const float * s1 = (const float *)((const char *) src1->data + i1*src1->nb[1]);
+        // row range for this partition
+        const int64_t ir0 = dr*part;
+        const int64_t ir1 = MIN(ir0 + dr, nr);
 
-#ifndef NDEBUG
-        for (int64_t i = 0; i < nc; ++i) {
-            //printf("p[%d] = %f\n", i, p[i]);
-            assert(!isnan(s0[i]));
-            assert(!isnan(s1[i]));
+        for (int64_t i1 = ir0; i1 < ir1; ++i1) {
+            const float * s0 = (const float *)((const char *) src0->data + i1*src0->nb[1]);
+            const float * s1 = (const float *)((const char *) src1->data + i1*src1->nb[1]);
+
+    #ifndef NDEBUG
+            for (int64_t i = 0; i < nc; ++i) {
+                //printf("p[%d] = %f\n", i, p[i]);
+                assert(!isnan(s0[i]));
+                assert(!isnan(s1[i]));
+            }
+    #endif // NDEBUG
+
+            float max = -INFINITY;
+            ggml_vec_max_f32(nc, &max, s0);
+            const ggml_float sum_softmax = ggml_vec_log_soft_max_f32(nc, st, s0, max);
+            assert(sum_softmax >= 0.0);
+
+            ggml_vec_add1_f32(nc, st, st, -sum_softmax);
+            ggml_vec_mul_f32(nc, st, st, s1);
+
+            float sum_st = 0.0f;
+            ggml_vec_sum_f32(nc, &sum_st, st);
+            sum_thread += sum_st;
+
+    #ifndef NDEBUG
+            for (int64_t i = 0; i < nc; ++i) {
+                assert(!isnan(st[i]));
+                assert(!isinf(st[i]));
+            }
+    #endif // NDEBUG
         }
-#endif // NDEBUG
-
-        float max = -INFINITY;
-        ggml_vec_max_f32(nc, &max, s0);
-        const ggml_float sum_softmax = ggml_vec_log_soft_max_f32(nc, st, s0, max);
-        assert(sum_softmax >= 0.0);
-
-        ggml_vec_add1_f32(nc, st, st, -sum_softmax);
-        ggml_vec_mul_f32(nc, st, st, s1);
-
-        float sum_st = 0.0f;
-        ggml_vec_sum_f32(nc, &sum_st, st);
-        sum_thread += sum_st;
-
-#ifndef NDEBUG
-        for (int64_t i = 0; i < nc; ++i) {
-            assert(!isnan(st[i]));
-            assert(!isinf(st[i]));
-        }
-#endif // NDEBUG
+        sums[part] = sum_thread;
     }
-    sums[ith] = sum_thread;
     ggml_barrier(params->threadpool);
 
     if (ith == 0) {
         float * dp = (float *) dst->data;
-        ggml_vec_sum_f32(nth, dp, sums);
+        ggml_vec_sum_f32(nth_part, dp, sums);
         dp[0] *= -1.0f / (float) nr;
     }
 }

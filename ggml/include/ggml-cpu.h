@@ -14,10 +14,11 @@ extern "C" {
         uint8_t * work_data; // work buffer, to be allocated by caller before calling to `ggml_graph_compute()`
 
         int n_threads;
-        // configured thread count whose arithmetic partition must be reproduced
-        // (0 means equal to n_threads)
+        // Thread count that fixes the floating-point summation order of the ops whose result depends on it (0 means n_threads).
+        // n_threads may be larger: the extra workers only share the work and leave that partition unchanged.
         int n_threads_logical;
-        // run the bit-exact OpenBLAS orchestration for eligible mul_mat ops
+        // Run the large f32-output mul_mat ops of the BLAS backend with the bit-exact replica of its OpenBLAS sgemm call.
+        // Needs a plan made for a backend that enabled the path (it reserves the work buffer for the replica).
         int exact_blas;
         struct ggml_threadpool * threadpool;
 
@@ -142,6 +143,18 @@ extern "C" {
     GGML_BACKEND_API void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_callback abort_callback, void * abort_callback_data);
 
     GGML_BACKEND_API void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref);
+
+    // Run the large f32-output mul_mat ops that the BLAS backend would claim through the bit-exact replica of its OpenBLAS sgemm
+    // call (enabled != 0): the BLAS backend stops claiming them while any CPU backend of the process has this switched on.
+    // Weights must stay unchanged while the path is on; graph inputs and trainable parameters are never cached.
+    GGML_BACKEND_API void ggml_backend_cpu_set_exact_blas(ggml_backend_t backend_cpu, int enabled);
+
+    // True when a CPU backend has that path enabled and the OpenBLAS runtime it needs is available on this machine.
+    GGML_BACKEND_API bool ggml_backend_cpu_exact_blas_enabled(void);
+
+    // Drop the converted weight copies of that path. Call it after weights were freed or replaced while the path stays on
+    // (for example LoRA adapters), otherwise results keep coming from the old copies.
+    GGML_BACKEND_API void ggml_backend_cpu_exact_blas_drop_weights(ggml_backend_t backend_cpu);
 
     GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cpu_reg(void);
 

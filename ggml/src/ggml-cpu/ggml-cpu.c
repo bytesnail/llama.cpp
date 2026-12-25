@@ -13,12 +13,10 @@
 #include "vec.h"
 #include "ops.h"
 
-// Use the lightweight atomic barrier in OpenMP builds as well.
-#define GGML_CPU_SPIN_BARRIER
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
-#include "exact_blas.h"
+#include "exact-blas.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -517,6 +515,7 @@ struct ggml_threadpool {
 
     struct ggml_compute_state * workers;   // per thread state
     int          n_threads;   // Number of threads in the pool
+    int          n_workers;   // allocated entries of per thread state (an OpenMP pool may host a wider team)
     int32_t      prio;        // Scheduling priority
     uint32_t     poll;        // Polling level (0 - no polling)
 
@@ -592,15 +591,14 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
-void ggml_barrier(struct ggml_threadpool * tp) {
+// Lightweight atomic barrier that never sleeps (spins, then yields on Linux). The exact BLAS path calls it directly on every build for its
+// short, frequent barriers; everything else keeps ggml_barrier so OpenMP waiters can sleep. Without OpenMP ggml_barrier is this barrier as well.
+void ggml_barrier_spin(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
         return;
     }
 
-#if defined(GGML_USE_OPENMP) && !defined(GGML_CPU_SPIN_BARRIER)
-    #pragma omp barrier
-#else
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
     // enter barrier (full seq-cst fence)
@@ -636,6 +634,17 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     #else
     atomic_thread_fence(memory_order_seq_cst);
     #endif
+}
+
+void ggml_barrier(struct ggml_threadpool * tp) {
+#ifdef GGML_USE_OPENMP
+    int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+    if (n_threads == 1) {
+        return;
+    }
+    #pragma omp barrier
+#else
+    ggml_barrier_spin(tp);
 #endif
 }
 
@@ -1386,7 +1395,9 @@ void ggml_compute_forward_mul_mat(
     }
 
     // Bit-exact OpenBLAS orchestration for ops that the BLAS backend used to claim.
-    if (!params->use_ref && params->exact_blas && ggml_cpu_exact_blas_eligible(dst)) {
+    // The work buffer is only large enough when the plan was made with the path switched on.
+    if (!params->use_ref && params->exact_blas && ggml_cpu_exact_blas_eligible(dst) &&
+        params->wsize >= ggml_cpu_exact_blas_workspace_size(dst)) {
         ggml_cpu_exact_blas_mul_mat(params, dst);
         return;
     }
@@ -2935,6 +2946,11 @@ static bool ggml_thread_cpumask_is_valid(const bool * mask) {
     return false;
 }
 
+// True when the caller created the pool with a CPU mask: the workers then get their placement from that mask.
+bool ggml_threadpool_has_cpumask(struct ggml_threadpool * tp) {
+    return tp != NULL && tp->workers != NULL && ggml_thread_cpumask_is_valid(tp->workers[0].cpumask);
+}
+
 #if defined(__linux__) && defined(GGML_USE_OPENMP)
 // Bind OpenMP workers to distinct physical cores when the user has not asked
 // for a specific placement. Keeps both SMT siblings in the mask so the kernel
@@ -2956,7 +2972,8 @@ static int ggml_autobind_read_int(const char * path, int * out) {
 }
 
 static void ggml_autobind_init(void) {
-    if (getenv("OMP_PROC_BIND") != NULL) {
+    // the user asked for a placement of their own
+    if (getenv("OMP_PROC_BIND") != NULL || getenv("OMP_PLACES") != NULL) {
         return;
     }
     cpu_set_t allowed;
@@ -2964,7 +2981,8 @@ static void ggml_autobind_init(void) {
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
         return;
     }
-    struct grp { int pkg; int core; int n; int cpu[64]; } groups[512];
+    // too large for the stack of a worker thread (musl gives threads 128 KiB); only used under ggml_autobind_once
+    static struct grp { int pkg; int core; int n; int cpu[64]; } groups[512];
     int ngroups = 0;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
         if (!CPU_ISSET(cpu, &allowed)) continue;
@@ -3017,6 +3035,8 @@ static void ggml_autobind_init(void) {
 }
 
 static void ggml_cpu_autobind_thread(int ith, int nth) {
+    // only the exact BLAS path needs the wider physical team that this placement serves
+    if (!ggml_cpu_exact_blas_is_enabled()) return;
     pthread_once(&ggml_autobind_once, ggml_autobind_init);
     if (ggml_autobind_ncores <= 0) return;
     if (nth <= ggml_autobind_ncores) {
@@ -3059,9 +3079,8 @@ static void ggml_thread_cpumask_next(const bool * global_mask, bool * local_mask
 void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     if (!threadpool) return;
 
-    const int n_threads = threadpool->n_threads;
-
 #ifndef GGML_USE_OPENMP
+    const int n_threads = threadpool->n_threads;
     struct ggml_compute_state* workers = threadpool->workers;
 
     ggml_mutex_lock(&threadpool->mutex);
@@ -3082,7 +3101,7 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     ggml_cond_destroy(&threadpool->cond);
 #endif // GGML_USE_OPENMP
 
-    const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
+    const size_t workers_size = sizeof(struct ggml_compute_state) * threadpool->n_workers;
     ggml_aligned_free(threadpool->workers, workers_size);
     ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
 }
@@ -3230,8 +3249,6 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
-                        size_t exact_blas = ggml_cpu_exact_blas_workspace_size(node);
-                        if (exact_blas > cur) cur = exact_blas;
                     } break;
                 case GGML_OP_OUT_PROD:
                     {
@@ -3463,6 +3480,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+        if (state->ith == 0 && cplan->exact_blas && node->op != GGML_OP_MUL_MAT) {
+            // any other op may write the memory that a later mul_mat reads: the packed activation cache only survives consecutive mul_mat nodes
+            ggml_cpu_exact_blas_invalidate_activation_cache();
+        }
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3661,22 +3683,29 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     }
 
     // Allocate and init workers state
-    const size_t workers_size = sizeof(struct ggml_compute_state) * tpp->n_threads;
+#ifdef GGML_USE_OPENMP
+    // The OpenMP team is sized per graph compute and may be wider than this pool's thread count (see ggml_cpu_team_threads): a pool handed in by the caller gets per-thread state for every thread count a plan may request.
+    const int n_workers = cplan == NULL ? GGML_MAX_N_THREADS : tpp->n_threads;
+#else
+    const int n_workers = tpp->n_threads;
+#endif
+    const size_t workers_size = sizeof(struct ggml_compute_state) * n_workers;
     struct ggml_compute_state * workers = ggml_aligned_malloc(workers_size);
 
     memset(workers, 0, workers_size);
-    for (int j = 0; j < tpp->n_threads; j++) {
+    for (int j = 0; j < n_workers; j++) {
         workers[j].threadpool = threadpool;
         workers[j].ith        = j;
     }
 
-    threadpool->workers = workers;
+    threadpool->workers  = workers;
+    threadpool->n_workers = n_workers;
 
 #ifdef GGML_USE_OPENMP
     int32_t cpumask_iter = 0;
 
     // Compute CPU masks for each thread
-    for (int j = 0; j < tpp->n_threads; j++) {
+    for (int j = 0; j < n_workers; j++) {
         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
     }
 #else // GGML_USE_OPENMP
@@ -3762,7 +3791,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             ggml_thread_apply_priority(threadpool->prio);
             if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
                 ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
-            } else {
+            } else if (ith > 0 && cplan->exact_blas) {
+                // bind the workers only, and only for a plan that runs the exact BLAS path: thread 0 is the caller's own thread and keeps its
+                // affinity, and backends that did not switch the path on keep the placement they had
                 ggml_cpu_autobind_thread(ith, n_threads);
             }
             ggml_graph_compute_thread(&threadpool->workers[ith]);

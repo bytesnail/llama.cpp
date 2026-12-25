@@ -959,11 +959,12 @@ class tensor_traits_common : public tensor_traits_base {
                     const int64_t DV      = op->src[2]->ne[0];  // DV
 
                     // Tiled flash attention scratch (tile sizes defined in common.h)
-                    // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding
+                    // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding. Shapes the SpacemiT kernels decline run the generic layout, so this has to cover its padding and alignment slack.
                     size_t prefill = sizeof(float) *
                                      (GGML_FA_TILE_Q * DK + 2 * GGML_FA_TILE_Q * GGML_FA_TILE_KV + GGML_FA_TILE_Q * DV +
-                                      GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK + DK) *
-                                     n_tasks;
+                                      GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK + DK + 7 * (int64_t) GGML_FA_SCRATCH_PAD) *
+                                     n_tasks +
+                                     64;
 
                     // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                     // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ

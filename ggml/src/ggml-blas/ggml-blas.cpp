@@ -28,6 +28,22 @@ struct ggml_backend_blas_context {
 #endif
 };
 
+// The thread count of the library is process-wide state. Every BLAS call of this backend sets it itself: out_prod can no longer rely on
+// the value that a mul_mat left behind, because mul_mat ops may be served by the CPU backend instead.
+static void ggml_backend_blas_set_num_threads(int n_threads) {
+#if defined(GGML_BLAS_USE_OPENBLAS)
+    openblas_set_num_threads(n_threads);
+#elif defined(GGML_BLAS_USE_BLIS)
+    bli_thread_set_num_threads(n_threads);
+#elif defined(GGML_BLAS_USE_NVPL)
+    nvpl_blas_set_num_threads(n_threads);
+#elif defined(GGML_BLAS_USE_MKL)
+    mkl_set_num_threads(n_threads);
+#else
+    GGML_UNUSED(n_threads);
+#endif
+}
+
 static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -116,15 +132,7 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
 #endif
     }
 
-#if defined(GGML_BLAS_USE_OPENBLAS)
-    openblas_set_num_threads(ctx->n_threads);
-#elif defined(GGML_BLAS_USE_BLIS)
-    bli_thread_set_num_threads(ctx->n_threads);
-#elif defined(GGML_BLAS_USE_NVPL)
-    nvpl_blas_set_num_threads(ctx->n_threads);
-#elif defined(GGML_BLAS_USE_MKL)
-    mkl_set_num_threads(ctx->n_threads);
-#endif
+    ggml_backend_blas_set_num_threads(ctx->n_threads);
 
     for (int64_t i13 = 0; i13 < ne13; i13++) {
         for (int64_t i12 = 0; i12 < ne12; i12++) {
@@ -204,9 +212,9 @@ static void ggml_backend_blas_out_prod(ggml_backend_blas_context * ctx, struct g
     float * b = (float *) ((char *) src0->data);
     float * c = (float *) ((char *) dst->data);
 
-    cblas_sgemm(CblasRowMajor, transposeA, CblasNoTrans, m, n, k, 1.0, a, lda, b, n, 0.0, c, n);
+    ggml_backend_blas_set_num_threads(ctx->n_threads);
 
-    GGML_UNUSED(ctx);
+    cblas_sgemm(CblasRowMajor, transposeA, CblasNoTrans, m, n, k, 1.0, a, lda, b, n, 0.0, c, n);
 }
 
 // backend interface
@@ -394,6 +402,22 @@ static ggml_backend_buffer_t ggml_backend_blas_device_buffer_from_host_ptr(ggml_
     GGML_UNUSED(max_tensor_size);
 }
 
+// True when a CPU backend in this process switched on the bit-exact OpenBLAS orchestration and its replicated driver is available: only then does ggml-cpu serve the large mul_mat ops that this backend would otherwise claim.
+static bool ggml_backend_blas_mul_mat_served_by_cpu(void) {
+    static bool (* is_enabled)(void) = []() -> bool (*)(void) {
+        ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!dev_cpu) {
+            return nullptr;
+        }
+        ggml_backend_reg_t reg_cpu = ggml_backend_dev_backend_reg(dev_cpu);
+        if (!reg_cpu) {
+            return nullptr;
+        }
+        return (bool (*)(void)) ggml_backend_reg_get_proc_address(reg_cpu, "ggml_backend_cpu_exact_blas_enabled");
+    }();
+    return is_enabled && is_enabled();
+}
+
 static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
@@ -412,10 +436,36 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
 
         case GGML_OP_MUL_MAT:
         {
-            // Served by the bit-exact OpenBLAS orchestration in ggml-cpu for
-            // contexts whose CPU backend has exact_blas enabled; other graphs
-            // (e.g. the multimodal vision encoder) keep the plain CPU path.
-            return false;
+            // Everywhere else (other BLAS vendors, no OpenBLAS runtime, callers that did not opt in) the BLAS path stays as it was.
+            if (ggml_backend_blas_mul_mat_served_by_cpu()) {
+                return false;
+            }
+
+            // BLAS usually is only faster for large matrices
+
+            const int64_t ne10 = src1->ne[0];
+
+            const int64_t ne0 = op->ne[0];
+            const int64_t ne1 = op->ne[1];
+
+            // TODO: find the optimal value
+            const int64_t min_batch = 32;
+
+            // default back to CPU fast path
+            // see: https://github.com/ggml-org/llama.cpp/issues/25565
+            if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+                return false;
+            }
+
+            if (op->type != GGML_TYPE_F32) { // the result is written as F32
+                return false;
+            }
+
+            return ggml_is_contiguous(src0) &&
+                   ggml_is_contiguous(src1) &&
+                   src1->type == GGML_TYPE_F32 &&
+                   (ne0 >= min_batch && ne1 >= min_batch && ne10 >= min_batch) &&
+                   (src0->type == GGML_TYPE_F32 || ggml_get_type_traits(src0->type)->to_float != NULL);
         }
 
         case GGML_OP_OUT_PROD:

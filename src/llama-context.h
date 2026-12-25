@@ -458,6 +458,7 @@ private:
     int32_t n_reallocs_diff = 0;
 
     ggml_backend_t backend_cpu = nullptr;
+    bool cpu_exact_blas = false; // the CPU backend runs the bit-exact replica of the BLAS backend's sgemm for large mul_mat ops
     std::vector<ggml_backend_ptr> backends;
 
     // training

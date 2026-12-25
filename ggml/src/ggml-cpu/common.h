@@ -6,7 +6,12 @@
 #include "ggml-impl.h"
 #include "simd-mappings.h"
 
+// Query rows per flash attention tile: 128 was measured on the AVX2 x86 path, every other target keeps the previous 64.
+#if defined(__AVX2__)
 #define GGML_FA_TILE_Q  128
+#else
+#define GGML_FA_TILE_Q  64
+#endif
 #define GGML_FA_TILE_KV 64
 #define GGML_FA_SCRATCH_PAD 32
 

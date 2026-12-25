@@ -56,8 +56,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
-        ggml-cpu/exact_blas.h
-        ggml-cpu/exact_blas.cpp
+        ggml-cpu/exact-blas.h
+        ggml-cpu/exact-blas.cpp
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
@@ -82,6 +82,9 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_OPENMP)
         target_link_libraries(${GGML_CPU_NAME} PRIVATE ${GGML_OPENMP_TARGET_C} ${GGML_OPENMP_TARGET_CXX})
     endif()
+
+    # exact-blas.cpp opens the OpenBLAS runtime with dlopen(): static builds need libdl where it is not part of libc
+    target_link_libraries(${GGML_CPU_NAME} PRIVATE ${CMAKE_DL_LIBS})
 
     if (GGML_LLAMAFILE)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_LLAMAFILE)
