@@ -1026,8 +1026,31 @@ inline static void ggml_vec_gelu_erf_bf16(const int n, ggml_bf16_t * y, const gg
 
 #ifdef GGML_GELU_FP16
 inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX2__) && defined(__F16C__)
+    // Bit-exact vectorization: the table input is the f32->f16 rounding of x,
+    // the table holds the f16-rounded result, and the boundary branches keep
+    // their exact thresholds (NaN takes the table path like the scalar loop).
+    const __m256 vneg = _mm256_set1_ps(-10.0f);
+    const __m256 vpos = _mm256_set1_ps(10.0f);
+    const __m256 vzero = _mm256_setzero_ps();
+    const __m256i mask16 = _mm256_set1_epi32(0xFFFF);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 xv = _mm256_loadu_ps(x + i);
+        const __m256 lo = _mm256_cmp_ps(xv, vneg, _CMP_LE_OQ);
+        const __m256 hi = _mm256_cmp_ps(xv, vpos, _CMP_GE_OQ);
+        const __m128i idx16 = _mm256_cvtps_ph(xv, 0);
+        const __m256i idx32 = _mm256_cvtepu16_epi32(idx16);
+        __m256i gt = _mm256_i32gather_epi32((const int *) ggml_table_gelu_f16, idx32, 2);
+        gt = _mm256_and_si256(gt, mask16);
+        const __m128i p16 = _mm_packus_epi32(_mm256_castsi256_si128(gt), _mm256_extracti128_si256(gt, 1));
+        __m256 res = _mm256_blendv_ps(_mm256_cvtph_ps(p16), xv, hi);
+        res = _mm256_blendv_ps(res, vzero, lo);
+        _mm256_storeu_ps(y + i, res);
+    }
+#endif
     uint16_t t;
-    for (int i = 0; i < n; ++i) {
+    for (; i < n; ++i) {
         if (x[i] <= -10.0f) {
             y[i] = 0.0f;
         } else if (x[i] >= 10.0f) {
@@ -1579,8 +1602,30 @@ inline static void ggml_vec_reglu_bf16(const int n, ggml_bf16_t * y, const ggml_
 
 #ifdef GGML_GELU_FP16
 inline static void ggml_vec_geglu_f32(const int n, float * y, const float * x, const float * g) {
+    int i = 0;
+#if defined(__AVX2__) && defined(__F16C__)
+    const __m256 vneg = _mm256_set1_ps(-10.0f);
+    const __m256 vpos = _mm256_set1_ps(10.0f);
+    const __m256 vzero = _mm256_setzero_ps();
+    const __m256i mask16 = _mm256_set1_epi32(0xFFFF);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 xv = _mm256_loadu_ps(x + i);
+        const __m256 gv = _mm256_loadu_ps(g + i);
+        const __m256 lo = _mm256_cmp_ps(xv, vneg, _CMP_LE_OQ);
+        const __m256 hi = _mm256_cmp_ps(xv, vpos, _CMP_GE_OQ);
+        const __m128i idx16 = _mm256_cvtps_ph(xv, 0);
+        const __m256i idx32 = _mm256_cvtepu16_epi32(idx16);
+        __m256i gt = _mm256_i32gather_epi32((const int *) ggml_table_gelu_f16, idx32, 2);
+        gt = _mm256_and_si256(gt, mask16);
+        const __m128i p16 = _mm_packus_epi32(_mm256_castsi256_si128(gt), _mm256_extracti128_si256(gt, 1));
+        __m256 res = _mm256_blendv_ps(_mm256_cvtph_ps(p16), xv, hi);
+        __m256 prod = _mm256_mul_ps(res, gv);
+        prod = _mm256_blendv_ps(prod, vzero, lo);
+        _mm256_storeu_ps(y + i, prod);
+    }
+#endif
     uint16_t t;
-    for (int i = 0; i < n; ++i) {
+    for (; i < n; ++i) {
         if (x[i] <= -10.0f) {
             y[i] = 0.0f;
         } else if (x[i] >= 10.0f) {

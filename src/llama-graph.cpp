@@ -684,6 +684,65 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 
     const auto fill_mask = [&](auto * data, int64_t ne, int n_swa, llama_swa_type swa_type, bool causal, const int32_t * scope) {
         using T = std::remove_reference_t<decltype(*data)>;
+        // Fast path for one sequence id with sequential positions and no
+        // ALiBi/scope: every row's valid keys form a contiguous interval, so the
+        // mask is filled with bulk memory writes instead of the O(n_tokens^2)
+        // scalar loop below.
+        bool fast_ok = !hparams.use_alibi && scope == nullptr &&
+                       ubatch->seq_id != nullptr && ubatch->pos != nullptr;
+        if (fast_ok) {
+            const llama_seq_id s0 = ubatch->seq_id[0][0];
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                if (ubatch->seq_id[i][0] != s0 || ubatch->pos[i] != (llama_pos) i) {
+                    fast_ok = false;
+                    break;
+                }
+            }
+        }
+        if (fast_ok) {
+            if (swa_type == LLAMA_SWA_TYPE_NONE && !causal) {
+                if (n_kv == n_tokens) {
+                    memset(data, 0, (size_t) n_tokens * (size_t) n_kv * sizeof(T));
+                } else {
+                    for (int64_t i1 = 0; i1 < n_tokens; ++i1) {
+                        T * row = data + i1 * n_kv;
+                        memset(row, 0, (size_t) n_tokens * sizeof(T));
+                        std::fill(row + n_tokens, row + n_kv, llama_cast<T>(-INFINITY));
+                    }
+                }
+                return;
+            }
+            std::fill(data, data + ne, llama_cast<T>(-INFINITY));
+            for (int64_t i1 = 0; i1 < n_tokens; ++i1) {
+                const llama_pos p1 = (llama_pos) i1;
+                int64_t lo = 0;
+                int64_t hi = n_tokens;
+                if (causal) {
+                    hi = std::min<int64_t>(hi, (int64_t) p1 + 1);
+                }
+                switch (swa_type) {
+                    case LLAMA_SWA_TYPE_NONE:
+                        break;
+                    case LLAMA_SWA_TYPE_STANDARD:
+                        lo = std::max<int64_t>(lo, (int64_t) p1 - (int64_t) n_swa + 1);
+                        break;
+                    case LLAMA_SWA_TYPE_CHUNKED:
+                        lo = std::max<int64_t>(lo, ((int64_t) p1 / n_swa) * n_swa);
+                        break;
+                    case LLAMA_SWA_TYPE_SYMMETRIC: {
+                        const int64_t half = (int64_t) n_swa / 2;
+                        lo = std::max<int64_t>(lo, (int64_t) p1 - half);
+                        hi = std::min<int64_t>(hi, (int64_t) p1 + half + 1);
+                    } break;
+                }
+                lo = std::max<int64_t>(lo, 0);
+                hi = std::min<int64_t>(hi, n_tokens);
+                if (hi > lo) {
+                    memset(data + i1 * n_kv + lo, 0, (size_t) (hi - lo) * sizeof(T));
+                }
+            }
+            return;
+        }
         std::fill(data, data + ne, llama_cast<T>(-INFINITY));
 
         for (int i1 = 0; i1 < n_tokens; ++i1) {
@@ -3402,8 +3461,11 @@ llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() con
     // flash attention requires an f16 mask
     const auto type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
-    // note: there is no KV cache, so the KV values are the tokens of the batch, padded like the KV cache (see llama_kv_cache::get_n_kv)
-    const int64_t n_kv = GGML_PAD(n_tokens, 256);
+    // note: there is no KV cache, so the KV values are the tokens of the batch.
+    // Only pad to the flash-attention KV tile (64) instead of the KV cache's 256
+    // alignment: short batches would otherwise run a mask/KV extent four times
+    // larger than the real sequence and compute masked padding tiles.
+    const int64_t n_kv = GGML_PAD(n_tokens, 64);
 
     inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, type_mask, n_kv, n_tokens, 1, 1);
     ggml_set_input(inp->self_attn_mask.raw);
@@ -3456,11 +3518,13 @@ ggml_tensor * llm_graph_context::build_attn(
     // the KV values and the KQ bias are padded with zeros up to the KV dimension of the mask
     const int64_t n_kv_pad = kq_mask->ne[0] - k->ne[2];
 
-    k = ggml_pad(ctx0, k, 0, 0, n_kv_pad, 0);
-    v = ggml_pad(ctx0, v, 0, 0, n_kv_pad, 0);
+    if (n_kv_pad > 0) {
+        k = ggml_pad(ctx0, k, 0, 0, n_kv_pad, 0);
+        v = ggml_pad(ctx0, v, 0, 0, n_kv_pad, 0);
 
-    if (kq_b) {
-        kq_b = ggml_pad(ctx0, kq_b, n_kv_pad, 0, 0, 0);
+        if (kq_b) {
+            kq_b = ggml_pad(ctx0, kq_b, n_kv_pad, 0, 0, 0);
+        }
     }
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);

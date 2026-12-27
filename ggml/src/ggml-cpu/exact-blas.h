@@ -34,6 +34,11 @@ size_t ggml_cpu_exact_blas_workspace_size(const struct ggml_tensor * dst);
 // that the BLAS backend used to perform for this shape.
 void ggml_cpu_exact_blas_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 
+// Same as above, but fuses the following elementwise node (GLU or ADD) into this GEMM epilogue when
+// this node is one of its inputs and the other input is already computed: the elementwise output
+// is written directly instead of the current mul_mat output tensor. Cooperative (all threads call).
+void ggml_cpu_exact_blas_mul_mat_epi(const struct ggml_compute_params * params, struct ggml_tensor * dst, struct ggml_tensor * epi);
+
 // Advances the per-graph epoch used to invalidate cached packed activations.
 void ggml_cpu_exact_blas_epoch_advance(void);
 

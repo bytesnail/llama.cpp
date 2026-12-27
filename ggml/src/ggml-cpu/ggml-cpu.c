@@ -495,6 +495,11 @@ typedef pthread_mutex_t    ggml_mutex_t;
 #endif
 
 // Threadpool def
+#define GGML_BARRIER_SPIN_SLOTS 32
+struct ggml_barrier_slot {
+    atomic_int v;
+    char pad[60];
+};
 struct ggml_threadpool {
     ggml_mutex_t mutex;       // mutex for cond.var
     ggml_cond_t  cond;        // cond.var for waiting for new work
@@ -507,6 +512,8 @@ struct ggml_threadpool {
     atomic_int GGML_CACHE_ALIGN n_barrier;
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
+    struct ggml_barrier_slot barrier_arrive[GGML_BARRIER_SPIN_SLOTS];
+    struct ggml_barrier_slot barrier_group[GGML_BARRIER_SPIN_SLOTS / 4];
 
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
@@ -593,7 +600,48 @@ static struct ggml_state g_state = {0};
 
 // Lightweight atomic barrier that never sleeps (spins, then yields on Linux). The exact BLAS path calls it directly on every build for its
 // short, frequent barriers; everything else keeps ggml_barrier so OpenMP waiters can sleep. Without OpenMP ggml_barrier is this barrier as well.
+static __thread int g_ggml_spin_ith = -1;
 void ggml_barrier_spin(struct ggml_threadpool * tp) {
+    const int spin_n = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+    const int spin_ith = g_ggml_spin_ith;
+    if (spin_n >= 2 && spin_n <= GGML_BARRIER_SPIN_SLOTS && spin_ith >= 0 && spin_ith < spin_n) {
+        const int passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
+        const int tag = passed + 1;
+        if (spin_ith == 0) {
+            const int gsz = 4;
+            const int first_end = spin_n < gsz ? spin_n : gsz;
+            for (int j = 1; j < first_end; ++j) {
+                while (atomic_load_explicit(&tp->barrier_arrive[j].v, memory_order_acquire) != tag) {
+                    ggml_thread_cpu_relax();
+                }
+            }
+            const int ngroups = (spin_n + gsz - 1) / gsz;
+            for (int g = 1; g < ngroups; ++g) {
+                while (atomic_load_explicit(&tp->barrier_group[g].v, memory_order_acquire) != tag) {
+                    ggml_thread_cpu_relax();
+                }
+            }
+            atomic_store_explicit(&tp->n_barrier_passed, tag, memory_order_release);
+        } else if ((spin_ith & 3) == 0) {
+            const int gsz = 4;
+            const int end = spin_ith + gsz < spin_n ? spin_ith + gsz : spin_n;
+            for (int j = spin_ith + 1; j < end; ++j) {
+                while (atomic_load_explicit(&tp->barrier_arrive[j].v, memory_order_acquire) != tag) {
+                    ggml_thread_cpu_relax();
+                }
+            }
+            atomic_store_explicit(&tp->barrier_group[spin_ith >> 2].v, tag, memory_order_release);
+            while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == passed) {
+                ggml_thread_cpu_relax();
+            }
+        } else {
+            atomic_store_explicit(&tp->barrier_arrive[spin_ith].v, tag, memory_order_release);
+            while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == passed) {
+                ggml_thread_cpu_relax();
+            }
+        }
+        return;
+    }
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
         return;
@@ -3339,8 +3387,18 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t n_kv_rows = node->src[1]->ne[1];
                         const int64_t n_kv_heads = node->src[1]->ne[2];
                         const int64_t kv_pad = ((n_kv_rows + GGML_FA_TILE_KV - 1) / GGML_FA_TILE_KV) * GGML_FA_TILE_KV;
-                        const size_t nbuf = ggml_is_numa() ? 2 : 1;
-                        const size_t prepack = sizeof(float)*(nbuf * (size_t) n_kv_heads * (size_t) kv_pad*(DK + DV) + 16) + 256;
+                        int fa_numa_nodes = 0;
+                        {
+                            struct stat numa_st;
+                            for (int q = 0; q < 8; ++q) {
+                                char numa_path[64];
+                                snprintf(numa_path, sizeof(numa_path), "/sys/devices/system/node/node%d", q);
+                                if (stat(numa_path, &numa_st) == 0) fa_numa_nodes++;
+                                else break;
+                            }
+                        }
+                        const size_t nbuf = fa_numa_nodes == 2 ? 2 : 1;
+                        const size_t prepack = sizeof(float)*(nbuf * (size_t) n_kv_heads * ((size_t) kv_pad*(DK + DV) + (size_t) (kv_pad / GGML_FA_TILE_KV) * (size_t) (DK * 16 + GGML_FA_TILE_KV * 16)) + 16) + 256;
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK + 7*(int64_t)GGML_FA_SCRATCH_PAD)*n_tasks + 64 + prepack;
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
@@ -3426,7 +3484,87 @@ static int ggml_cpu_try_fuse_ops(
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
+    if (node->op == GGML_OP_MUL_MAT && params->exact_blas &&
+            ggml_cpu_exact_blas_eligible(node) && node_n + 1 < cgraph->n_nodes &&
+            node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
+            node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1) {
+        struct ggml_tensor * epi = cgraph->nodes[node_n + 1];
+        const bool is_glu = epi->op == GGML_OP_GLU;
+        const bool is_add = epi->op == GGML_OP_ADD;
+        if ((is_glu || is_add) && epi->type == GGML_TYPE_F32 && ggml_is_contiguous(epi) &&
+                epi->src[0] != NULL && epi->src[1] != NULL &&
+                (epi->src[0] == node || epi->src[1] == node) &&
+                epi->ne[2] == 1 && epi->ne[3] == 1 &&
+                (!is_glu || ggml_get_op_params_i32(epi, 1) == 0)) {
+            const struct ggml_tensor * other = (epi->src[0] == node) ? epi->src[1] : epi->src[0];
+            const enum ggml_glu_op gop = is_glu ? ggml_get_glu_op(epi) : GGML_GLU_OP_SWIGLU;
+            if (other != node && other->type == GGML_TYPE_F32 && ggml_is_contiguous(other) &&
+                    other->ne[2] == 1 && other->ne[3] == 1 &&
+                    ggml_are_same_shape(other, node) && ggml_are_same_shape(epi, node) &&
+                    (!is_glu || gop == GGML_GLU_OP_SWIGLU || gop == GGML_GLU_OP_GEGLU)) {
+                ggml_cpu_exact_blas_mul_mat_epi(params, node, epi);
+                return 1;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_RMS_NORM && node_n + 2 < cgraph->n_nodes) {
+        // RMS_NORM + MUL (weight) + ROPE fusion
+        const int sub_idxs[3] = { node_n, node_n + 1, node_n + 2 };
+        const enum ggml_op sub_ops[3] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
+        const int sub_outs[1] = { node_n + 2 };
+        if (ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 3, sub_ops, sub_outs, 1)) {
+            struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * rope_node = cgraph->nodes[node_n + 2];
+            const struct ggml_tensor * mul_w = (mul_node->src[0] == node) ? mul_node->src[1] : mul_node->src[0];
+            const int rope_mode = ((const int32_t *) rope_node->op_params)[2];
+            if ((mul_node->src[0] == node || mul_node->src[1] == node) &&
+                rope_node->src[0] == mul_node &&
+                node->src[0]->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 &&
+                rope_node->type == GGML_TYPE_F32 && mul_w->type == GGML_TYPE_F32 &&
+                mul_w->nb[0] == sizeof(float) && node->src[0]->nb[0] == sizeof(float) &&
+                mul_w->ne[0] == node->ne[0] &&
+                ggml_are_same_shape(node, mul_node) && ggml_are_same_shape(node, rope_node) &&
+                rope_node->src[1] != NULL && rope_node->src[1]->type == GGML_TYPE_I32 &&
+                (rope_node->src[2] == NULL || rope_node->src[2]->type == GGML_TYPE_F32) &&
+                (rope_mode == GGML_ROPE_TYPE_NORMAL || rope_mode == GGML_ROPE_TYPE_NEOX)) {
+                ggml_compute_forward_rms_norm_mul_rope_fused(params, node, mul_node, rope_node);
+                return 2;
+            }
+        }
+    }
+
     if (node->op == GGML_OP_RMS_NORM) {
+        // RMS_NORM + MUL + ADD fusion (norm with weight followed by residual add)
+        {
+            const int sub_idxs[3] = { node_n, node_n + 1, node_n + 2 };
+            const enum ggml_op sub_ops[3] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+            const int sub_outs[1] = { node_n + 2 };
+            if (ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 3, sub_ops, sub_outs, 1)) {
+                struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
+                struct ggml_tensor * add_node = cgraph->nodes[node_n + 2];
+                const struct ggml_tensor * mul_w = (mul_node->src[0] == node)
+                    ? mul_node->src[1] : mul_node->src[0];
+                const struct ggml_tensor * add_r = (add_node->src[0] == mul_node)
+                    ? add_node->src[1] : add_node->src[0];
+                if ((mul_node->src[0] == node || mul_node->src[1] == node) &&
+                    (add_node->src[0] == mul_node || add_node->src[1] == mul_node) &&
+                    node->src[0]->type == GGML_TYPE_F32 &&
+                    mul_node->type      == GGML_TYPE_F32 &&
+                    add_node->type      == GGML_TYPE_F32 &&
+                    mul_w->type         == GGML_TYPE_F32 &&
+                    add_r->type         == GGML_TYPE_F32 &&
+                    mul_w->ne[0]        == node->ne[0]   &&
+                    mul_w->nb[0]        == sizeof(float) &&
+                    add_r->nb[0]        == sizeof(float) &&
+                    ggml_are_same_shape(node, add_node) &&
+                    ggml_are_same_shape(add_r, add_node)) {
+                    ggml_compute_forward_rms_norm_mul_add_fused(params, node, mul_node, add_node);
+                    return 2;
+                }
+            }
+        }
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
         if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
@@ -3450,6 +3588,7 @@ static int ggml_cpu_try_fuse_ops(
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+    g_ggml_spin_ith = state->ith;
     struct ggml_threadpool    * tp    = state->threadpool;
 
     const struct ggml_cgraph * cgraph = tp->cgraph;
@@ -3511,17 +3650,25 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if (node_n + 1 < cgraph->n_nodes) {
-            ggml_barrier(state->threadpool);
+            if (cplan->exact_blas) {
+                ggml_barrier_spin(state->threadpool);
+            } else {
+                ggml_barrier(state->threadpool);
+            }
         }
     }
-
 #ifdef GGML_USE_OPENMP
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p\n", state->ith, (const void *)cplan);
 #else
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
-    ggml_barrier(state->threadpool);
+    if (cplan->exact_blas) {
+        ggml_barrier_spin(state->threadpool);
+    } else {
+        ggml_barrier(state->threadpool);
+    }
+
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
@@ -3682,6 +3829,12 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
         threadpool->current_chunk    = 0;
+        for (int j = 0; j < GGML_BARRIER_SPIN_SLOTS; ++j) {
+            atomic_store_explicit(&threadpool->barrier_arrive[j].v, 0, memory_order_relaxed);
+            if (j < GGML_BARRIER_SPIN_SLOTS / 4) {
+                atomic_store_explicit(&threadpool->barrier_group[j].v, 0, memory_order_relaxed);
+            }
+        }
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
         threadpool->abort            = -1;
