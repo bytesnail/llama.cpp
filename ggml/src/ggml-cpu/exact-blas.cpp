@@ -18,6 +18,7 @@
 #include "ggml-impl.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -30,6 +31,10 @@
 #endif
 #include <mutex>
 #include <vector>
+
+#if defined(__AVX2__) && defined(__FMA__)
+#define GGML_EXACT_BLAS_CUSTOM_SGEMM 1
+#endif
 
 // The replica drives OpenBLAS through its POSIX interface; platforms without it (or builds that define
 // GGML_CPU_EXACT_BLAS_DISABLE) only get the disabled stubs at the end of this file.
@@ -46,7 +51,6 @@ std::atomic<int> g_enabled_backends{0};
 std::atomic<uint64_t> g_graph_epoch{0};
 
 #ifdef GGML_CPU_EXACT_BLAS
-
 typedef int  (*sgemm_kernel_fn)(long, long, long, float, float *, float *, float *, long);
 typedef int  (*sgemm_copy_fn)(long, long, float *, long, float *);
 typedef void (*cblas_sgemm_fn)(int, int, int, int, int, int, float,
@@ -77,7 +81,7 @@ constexpr int  MAX_PART_THREADS = 64;
 constexpr size_t B_PACK_BUDGET = (size_t) 32 * 1024 * 1024;
 // Packed activation reuse cache (q/k/v and gate/up share the same input).
 // Only activations whose packed form fits comfortably are cached.
-constexpr size_t ACT_CACHE_MAX_BYTES = (size_t) 24 * 1024 * 1024;
+constexpr size_t ACT_CACHE_MAX_BYTES = (size_t) 128 * 1024 * 1024;
 
 struct lib_state {
     bool               ready = false;
@@ -287,6 +291,7 @@ float * get_weight_f32_temp(const ggml_tensor * src0) {
 
 struct piece_t { int region; int start; int width; long prefix_rows; };
 struct ablock_t { int ci; long is; long width; long prefix_cols; };
+struct eb_task_t { int abi; int r0; int rows; uint64_t tm; };
 
 struct ws_header {
     int                pack_ctr;
@@ -312,7 +317,14 @@ struct ws_header {
     int                rb[130];
     piece_t            pieces[128];
     ablock_t           ablocks[256];
+    int                custom_ok;
+    int                uniform_ok;
+    int                uniform_ntasks;
+    eb_task_t          uniform_tasks[1024];
 };
+#ifdef GGML_EXACT_BLAS_CUSTOM_SGEMM
+static void eb_fill_uniform(ws_header * h);
+#endif
 
 // Per-master-thread cache of the last fully packed activation matrix. Graph
 // nodes execute in order with a barrier between nodes, so adjacent matmuls
@@ -325,6 +337,7 @@ struct act_cache_t {
     int          nt = 0;
     int          nchunks = 0;
     bool         valid = false;
+    bool         custom_layout = false;
     float *      buf = nullptr;
     size_t       cap = 0;
 
@@ -466,6 +479,20 @@ bool prepare_driver(ws_header * h, int M, int N, int nt_part) {
         }
     }
     h->nablocks = na;
+#ifdef GGML_EXACT_BLAS_CUSTOM_SGEMM
+    h->custom_ok = na > 0;
+    for (int i = 0; i < na && h->custom_ok; ++i) {
+        const long w = h->ablocks[i].width;
+        if (w < 16 || (w & 7) != 0 || w > 512) h->custom_ok = 0;
+    }
+#else
+    h->custom_ok = 0;
+#endif
+#ifdef GGML_EXACT_BLAS_CUSTOM_SGEMM
+    eb_fill_uniform(h);
+#else
+    h->uniform_ok = 0;
+#endif
     return true;
 }
 
@@ -488,7 +515,7 @@ inline void driver_barrier(const ggml_compute_params * params) {
 }
 
 // the OpenBLAS kernel and copy entry points take non-const pointers, so the buffers stay non-const here
-void run_driver(ws_header * h, const ggml_compute_params * params, int M, int N, int K,
+void run_driver_legacy(ws_header * h, const ggml_compute_params * params, int M, int N, int K,
                 float * A, float * C, float * packed_w, float * bbuf,
                 float * act_packed, bool full_layout, bool prepacked) {
     const int nchunks = h->nchunks;
@@ -614,6 +641,529 @@ void run_driver(ws_header * h, const ggml_compute_params * params, int M, int N,
     }
 }
 
+#ifdef GGML_EXACT_BLAS_CUSTOM_SGEMM
+
+static inline void eb_copy_f32(float * dst, const float * src, size_t n) {
+#if defined(__AVX2__)
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 a = _mm256_loadu_ps(src + i);
+        const __m256 b = _mm256_loadu_ps(src + i + 8);
+        _mm256_storeu_ps(dst + i, a);
+        _mm256_storeu_ps(dst + i + 8, b);
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_loadu_ps(src + i));
+    }
+#else
+    size_t i = 0;
+#endif
+    for (; i < n; ++i) dst[i] = src[i];
+}
+
+static inline void eb_zero_f32(float * dst, size_t n) {
+#if defined(__AVX2__)
+    const __m256 z = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(dst + i, z);
+#else
+    size_t i = 0;
+#endif
+    for (; i < n; ++i) dst[i] = 0.0f;
+}
+
+// ---------------------------------------------------------------------------
+// Custom bit-exact executor for the replicated OpenBLAS Haswell sgemm driver.
+//
+// The OpenBLAS Haswell 8x4 kernel computes every output element with one of
+// two fixed accumulation schemes (S: one sequential FMA chain; T: even/odd
+// split over the aligned part of each chunk). The schemes depend only on the
+// driver's (m, kernel-call rows) decomposition, which prepare_driver()
+// reproduces in tasks / groups below. The microkernels therefore preserve the
+// exact FMA order while avoiding OpenBLAS's per-call packing and cache
+// traffic.
+// ---------------------------------------------------------------------------
+
+template <int RM, int FN>
+static inline __attribute__((always_inline)) void eb_fast_s_tile(const float * const * wp, const float * A, long lda, int k, float * C, long ldc) {
+    __m256 acc[RM][FN];
+    const float * ap[RM];
+    #pragma GCC unroll 16
+    for (int r = 0; r < RM; ++r) {
+        ap[r] = A + (size_t) r * (size_t) lda;
+        #pragma GCC unroll 8
+        for (int f = 0; f < FN; ++f) acc[r][f] = _mm256_setzero_ps();
+    }
+    #pragma GCC unroll 2
+    for (int kk = 0; kk < k; ++kk) {
+        __m256 wv[FN];
+        #pragma GCC unroll 8
+        for (int f = 0; f < FN; ++f) wv[f] = _mm256_loadu_ps(wp[f] + (size_t) kk * 8);
+        #pragma GCC unroll 16
+        for (int r = 0; r < RM; ++r) {
+            __m256 b = _mm256_broadcast_ss(ap[r] + kk);
+            #pragma GCC unroll 8
+            for (int f = 0; f < FN; ++f) acc[r][f] = _mm256_fmadd_ps(wv[f], b, acc[r][f]);
+        }
+    }
+    #pragma GCC unroll 16
+    for (int r = 0; r < RM; ++r) {
+        float * cp = C + (size_t) r * (size_t) ldc;
+        #pragma GCC unroll 8
+        for (int f = 0; f < FN; ++f) {
+            __m256 c = _mm256_loadu_ps(cp + f * 8);
+            c = _mm256_add_ps(c, acc[r][f]);
+            _mm256_storeu_ps(cp + f * 8, c);
+        }
+    }
+}
+
+template <int RM, int FN>
+static inline __attribute__((always_inline)) void eb_fast_t_tile(const float * const * wp, const float * A, long lda, int k, float * C, long ldc) {
+    __m256 e[RM][FN], o[RM][FN];
+    const float * ap[RM];
+    #pragma GCC unroll 16
+    for (int r = 0; r < RM; ++r) {
+        ap[r] = A + (size_t) r * (size_t) lda;
+        #pragma GCC unroll 8
+        for (int f = 0; f < FN; ++f) { e[r][f] = _mm256_setzero_ps(); o[r][f] = _mm256_setzero_ps(); }
+    }
+    const int B = k & ~7;
+    int kk = 0;
+    #pragma GCC unroll 2
+    for (; kk < B; kk += 2) {
+        {
+            __m256 wv[FN];
+            #pragma GCC unroll 8
+            for (int f = 0; f < FN; ++f) wv[f] = _mm256_loadu_ps(wp[f] + (size_t) kk * 8);
+            #pragma GCC unroll 16
+            for (int r = 0; r < RM; ++r) {
+                __m256 b = _mm256_broadcast_ss(ap[r] + kk);
+                #pragma GCC unroll 8
+                for (int f = 0; f < FN; ++f) e[r][f] = _mm256_fmadd_ps(wv[f], b, e[r][f]);
+            }
+        }
+        {
+            __m256 wv[FN];
+            #pragma GCC unroll 8
+            for (int f = 0; f < FN; ++f) wv[f] = _mm256_loadu_ps(wp[f] + (size_t) (kk + 1) * 8);
+            #pragma GCC unroll 16
+            for (int r = 0; r < RM; ++r) {
+                __m256 b = _mm256_broadcast_ss(ap[r] + kk + 1);
+                #pragma GCC unroll 8
+                for (int f = 0; f < FN; ++f) o[r][f] = _mm256_fmadd_ps(wv[f], b, o[r][f]);
+            }
+        }
+    }
+    for (; kk < k; ++kk) {
+        __m256 wv[FN];
+        #pragma GCC unroll 8
+        for (int f = 0; f < FN; ++f) wv[f] = _mm256_loadu_ps(wp[f] + (size_t) kk * 8);
+        #pragma GCC unroll 16
+        for (int r = 0; r < RM; ++r) {
+            __m256 b = _mm256_broadcast_ss(ap[r] + kk);
+            #pragma GCC unroll 8
+            for (int f = 0; f < FN; ++f) e[r][f] = _mm256_fmadd_ps(wv[f], b, e[r][f]);
+        }
+    }
+    #pragma GCC unroll 16
+    for (int r = 0; r < RM; ++r) {
+        float * cp = C + (size_t) r * (size_t) ldc;
+        #pragma GCC unroll 8
+        for (int f = 0; f < FN; ++f) {
+            __m256 res = _mm256_add_ps(e[r][f], o[r][f]);
+            __m256 c = _mm256_loadu_ps(cp + f * 8);
+            c = _mm256_add_ps(c, res);
+            _mm256_storeu_ps(cp + f * 8, c);
+        }
+    }
+}
+
+// Which 8-column blocks of the first six rows of a 12-row kernel call use the T scheme.
+static void eb_sim12(long m, uint64_t & t0, uint64_t & t1) {
+    t0 = m >= 16 ? 1ULL : 0ULL;
+    t1 = 0;
+    if (m < 16) return;
+    long cursor = 0, rem = m;
+    for (;;) {
+        cursor += 8; rem -= 8;
+        if (rem < 16) { t0 |= 1ULL << (cursor / 8); cursor += 8; rem -= 8; break; }
+        cursor += 8; rem -= 8;
+        if (rem >= 16) continue;
+        t1 |= 1ULL << (cursor / 8);
+        cursor += 8; rem -= 8; break;
+    }
+}
+
+struct eb_row_group { int r0; int nr; uint64_t tmask; };
+
+static void eb_build_groups_call(long m, long ncall, int roff, std::vector<eb_row_group> & out) {
+    long r = 0, rem = ncall;
+    const long mb = m / 8;
+    const uint64_t allm = mb >= 64 ? ~0ULL : ((1ULL << mb) - 1);
+    while (rem > 11) {
+        if (m < 16) {
+            out.push_back({ roff + (int) r, 12, 0 });
+        } else {
+            uint64_t t0, t1;
+            eb_sim12(m, t0, t1);
+            out.push_back({ roff + (int) r, 6, t0 });
+            out.push_back({ roff + (int) r + 6, 6, t1 });
+        }
+        r += 12; rem -= 12;
+    }
+    if (rem > 7) { out.push_back({ roff + (int) r, 8, 0 }); r += 8; rem -= 8; }
+    if (rem > 3) { out.push_back({ roff + (int) r, 4, allm }); r += 4; rem -= 4; }
+    if (rem > 1) { out.push_back({ roff + (int) r, 2, 0 }); r += 2; rem -= 2; }
+    if (rem > 0) { out.push_back({ roff + (int) r, 1, 0 }); r += 1; rem -= 1; }
+}
+
+static void eb_build_task_rows(long m, long piece_width, bool own, std::vector<eb_row_group> & groups) {
+    if (own) {
+        long jjs = 0;
+        while (jjs < piece_width) {
+            const long r = piece_width - jjs;
+            long min_jj;
+            if (r >= 3 * UNROLL_N) min_jj = 3 * UNROLL_N;
+            else if (r > UNROLL_N) min_jj = UNROLL_N;
+            else min_jj = r;
+            eb_build_groups_call(m, min_jj, (int) jjs, groups);
+            jjs += min_jj;
+        }
+    } else {
+        eb_build_groups_call(m, piece_width, 0, groups);
+    }
+}
+
+static void eb_fill_uniform(ws_header * h) {
+    h->uniform_ok = 0;
+    h->uniform_ntasks = 0;
+    if (!h->custom_ok || h->nablocks <= 0 || h->npieces <= 0) return;
+    std::vector<int> piece_order(h->npieces);
+    for (int i = 0; i < h->npieces; ++i) piece_order[i] = i;
+    std::sort(piece_order.begin(), piece_order.end(), [h](int a, int b) {
+        return h->pieces[a].start < h->pieces[b].start;
+    });
+    std::vector<eb_task_t> segs;
+    segs.reserve(h->nablocks * 4);
+    std::vector<eb_row_group> groups;
+    for (int abi = 0; abi < h->nablocks; ++abi) {
+        const ablock_t * ab = &h->ablocks[abi];
+        for (int pidx = 0; pidx < h->npieces; ++pidx) {
+            const int pci = piece_order[pidx];
+            const piece_t * pc = &h->pieces[pci];
+            const bool own = (pc->region == ab->ci && ab->is == h->cb[ab->ci]);
+            groups.clear();
+            eb_build_task_rows(ab->width, pc->width, own, groups);
+            for (const auto & g : groups) {
+                const int start = (int) pc->start + g.r0;
+                const int rows = g.nr;
+                const uint64_t tm = g.tmask;
+                // rows of an 8-row kernel call are all S; a merged segment is
+                // valid because the arithmetic of a row only depends on tm.
+                if (!segs.empty() && segs.back().abi == abi && segs.back().r0 + segs.back().rows == start &&
+                    segs.back().tm == tm) {
+                    segs.back().rows += rows;
+                } else {
+                    segs.push_back({ abi, start, rows, tm });
+                }
+            }
+        }
+    }
+    // Split long segments so the task list is fine-grained enough for load balancing.
+    std::vector<eb_task_t> tasks;
+    tasks.reserve(segs.size() * 2);
+    for (const auto & sg : segs) {
+        const int nsub = (sg.rows + 63) / 64;
+        int r0 = sg.r0;
+        for (int q = 0; q < nsub; ++q) {
+            const int r1 = sg.r0 + (int) (((long) sg.rows * (q + 1)) / nsub);
+            const int rows = r1 - r0;
+            if (rows > 0) {
+                tasks.push_back({ sg.abi, r0, rows, sg.tm });
+                if (tasks.size() >= 1024) return;
+            }
+            r0 = r1;
+        }
+    }
+    // Largest work first (LPT order for the dynamic task counter).
+    std::sort(tasks.begin(), tasks.end(), [h](const eb_task_t & a, const eb_task_t & b) {
+        const long ca = (long) a.rows * h->ablocks[a.abi].width;
+        const long cb = (long) b.rows * h->ablocks[b.abi].width;
+        if (ca != cb) return ca > cb;
+        if (a.abi != b.abi) return a.abi < b.abi;
+        return a.r0 < b.r0;
+    });
+    h->uniform_ntasks = (int) tasks.size();
+    for (int i = 0; i < h->uniform_ntasks; ++i) h->uniform_tasks[i] = tasks[i];
+    h->uniform_ok = h->uniform_ntasks > 0;
+}
+
+template <int NR>
+static inline __attribute__((always_inline)) void eb_run_s_col(const float * sa_ci, int b0, int fn, int kc, long lda, long ldcC,
+        const float * A_ci, float * Cbase, int arow_idx, int crow_idx) {
+    const float * Arow = A_ci + (size_t) arow_idx * (size_t) lda;
+    float * Crow = Cbase + (size_t) crow_idx * (size_t) ldcC + (size_t) b0 * 8;
+    const float * wp[6];
+    for (int f = 0; f < fn; ++f) wp[f] = sa_ci + (size_t) (b0 + f) * (size_t) kc * 8;
+    if (NR == 6) {
+        if (fn == 2) eb_fast_s_tile<6, 2>(wp, Arow, lda, kc, Crow, ldcC);
+        else eb_fast_s_tile<6, 1>(wp, Arow, lda, kc, Crow, ldcC);
+    } else if (NR == 4) {
+        if (fn == 2) eb_fast_s_tile<4, 2>(wp, Arow, lda, kc, Crow, ldcC);
+        else eb_fast_s_tile<4, 1>(wp, Arow, lda, kc, Crow, ldcC);
+    } else if (NR == 2) {
+        if (fn == 4) eb_fast_s_tile<2, 4>(wp, Arow, lda, kc, Crow, ldcC);
+        else if (fn == 2) eb_fast_s_tile<2, 2>(wp, Arow, lda, kc, Crow, ldcC);
+        else eb_fast_s_tile<2, 1>(wp, Arow, lda, kc, Crow, ldcC);
+    } else {
+        if (fn == 6) eb_fast_s_tile<1, 6>(wp, Arow, lda, kc, Crow, ldcC);
+        else if (fn == 2) eb_fast_s_tile<1, 2>(wp, Arow, lda, kc, Crow, ldcC);
+        else eb_fast_s_tile<1, 1>(wp, Arow, lda, kc, Crow, ldcC);
+    }
+}
+
+template <int NR>
+static inline __attribute__((always_inline)) void eb_run_t_col(const float * sa_ci, int b0, int fn, int kc, long lda, long ldcC,
+        const float * A_ci, float * Cbase, int arow_idx, int crow_idx) {
+    const float * Arow = A_ci + (size_t) arow_idx * (size_t) lda;
+    float * Crow = Cbase + (size_t) crow_idx * (size_t) ldcC + (size_t) b0 * 8;
+    const float * wp[3];
+    for (int f = 0; f < fn; ++f) wp[f] = sa_ci + (size_t) (b0 + f) * (size_t) kc * 8;
+    if (NR == 6) {
+        if (fn == 2) {
+            eb_fast_t_tile<3, 2>(wp, Arow, lda, kc, Crow, ldcC);
+            eb_fast_t_tile<3, 2>(wp, Arow + 3 * lda, lda, kc, Crow + 3 * ldcC, ldcC);
+        } else eb_fast_t_tile<6, 1>(wp, Arow, lda, kc, Crow, ldcC);
+    } else if (NR == 4) {
+        if (fn == 3) {
+            eb_fast_t_tile<2, 3>(wp, Arow, lda, kc, Crow, ldcC);
+            eb_fast_t_tile<2, 3>(wp, Arow + 2 * lda, lda, kc, Crow + 2 * ldcC, ldcC);
+        } else if (fn == 2) {
+            eb_fast_t_tile<2, 2>(wp, Arow, lda, kc, Crow, ldcC);
+            eb_fast_t_tile<2, 2>(wp, Arow + 2 * lda, lda, kc, Crow + 2 * ldcC, ldcC);
+        } else eb_fast_t_tile<4, 1>(wp, Arow, lda, kc, Crow, ldcC);
+    } else if (NR == 2) {
+        if (fn == 3) eb_fast_t_tile<2, 3>(wp, Arow, lda, kc, Crow, ldcC);
+        else if (fn == 2) eb_fast_t_tile<2, 2>(wp, Arow, lda, kc, Crow, ldcC);
+        else eb_fast_t_tile<2, 1>(wp, Arow, lda, kc, Crow, ldcC);
+    } else {
+        eb_fast_t_tile<1, 1>(wp, Arow, lda, kc, Crow, ldcC);
+    }
+}
+
+template <int NR>
+static void eb_run_class(const float * sa_ci, uint64_t tm, const std::vector<eb_row_group> & groups, int rb_start, int rb_end,
+        int mb, int kc, long lda, long ldcC, const float * A_ci, float * Cbase, int a_off, int c_off) {
+    int tiles[1024];
+    int ntiles = 0;
+    for (int j = rb_start; j < rb_end; ++j) {
+        const eb_row_group & g = groups[j];
+        if (g.tmask != tm) continue;
+        int gnr = g.nr;
+        if (gnr == 8) gnr = 4;
+        if (gnr != NR) continue;
+        if (NR == 4 && g.nr == 8) {
+            if (ntiles + 2 > 1024) break;
+            tiles[ntiles++] = g.r0;
+            tiles[ntiles++] = g.r0 + 4;
+        } else {
+            if (ntiles + 1 > 1024) break;
+            tiles[ntiles++] = g.r0;
+        }
+    }
+    if (ntiles == 0) return;
+    int b = 0;
+    while (b < mb) {
+        const bool isT = ((tm >> b) & 1ULL) != 0;
+        int len = 0;
+        while (b + len < mb && (((tm >> (b + len)) & 1ULL) != 0) == isT) len++;
+        int maxfn;
+        if (!isT) maxfn = (NR >= 4) ? 2 : (NR == 2 ? 4 : 6);
+        else maxfn = (NR == 6) ? 2 : (NR == 4 ? 3 : (NR == 2 ? 3 : 1));
+        int b0 = b;
+        while (b0 < b + len) {
+            const int rem = (b + len) - b0;
+            int fn = rem >= maxfn ? maxfn : rem;
+            if (!isT && NR == 1) { if (rem >= 6) fn = 6; else if (rem >= 2) fn = 2; else fn = 1; }
+            if (!isT && NR == 2) { if (rem >= 4) fn = 4; else if (rem >= 2) fn = 2; else fn = 1; }
+            if (!isT && NR >= 4) { fn = rem >= 2 ? 2 : 1; }
+            if (isT && NR == 6) { fn = rem >= 2 ? 2 : 1; }
+            if (isT && NR == 4) { fn = rem >= 3 ? 3 : (rem == 2 ? 2 : 1); }
+            if (isT && NR == 2) { fn = rem >= 3 ? 3 : (rem == 2 ? 2 : 1); }
+            for (int ti = 0; ti < ntiles; ++ti) {
+                const int arow = tiles[ti] - a_off;
+                const int crow = tiles[ti] - c_off;
+                if (isT) eb_run_t_col<NR>(sa_ci, b0, fn, kc, lda, ldcC, A_ci, Cbase, arow, crow);
+                else     eb_run_s_col<NR>(sa_ci, b0, fn, kc, lda, ldcC, A_ci, Cbase, arow, crow);
+            }
+            b0 += fn;
+        }
+        b += len;
+    }
+}
+
+static void eb_dispatch_class(const float * sa_ci, uint64_t tm, const std::vector<eb_row_group> & groups, int rb_start, int rb_end,
+        int mb, int kc, long lda, long ldcC, const float * A_ci, float * Cbase, int a_off, int c_off, int nr) {
+    switch (nr) {
+        case 6: eb_run_class<6>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off); break;
+        case 4: eb_run_class<4>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off); break;
+        case 2: eb_run_class<2>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off); break;
+        default: eb_run_class<1>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off); break;
+    }
+}
+
+// Uniform-tmask executor: when every row of an ablock uses the same S/T scheme,
+// rows from all original OpenBLAS pieces can be processed together, which
+// removes the per-piece weight reload (important for short token counts).
+static void eb_run_uniform_task(const ws_header * h, int abi, int row_start, int row_count, uint64_t tm,
+        long N, long K, const float * A_src, float * C, const float * packed_w) {
+    static constexpr int ROWBLOCK_ROWS = 96;
+    const ablock_t * ab = &h->ablocks[abi];
+    const int m = (int) ab->width;
+    const int mb = m / 8;
+    float * Cbase = C + (size_t) row_start * (size_t) N + (size_t) ab->is;
+    static thread_local std::vector<eb_row_group> groups;
+    groups.clear();
+    int r = 0, rem = row_count;
+    while (rem >= 6) { groups.push_back({ r, 6, tm }); r += 6; rem -= 6; }
+    if (rem > 3) { groups.push_back({ r, 4, tm }); r += 4; rem -= 4; }
+    if (rem > 1) { groups.push_back({ r, 2, tm }); r += 2; rem -= 2; }
+    if (rem > 0) { groups.push_back({ r, 1, tm }); r += 1; rem -= 1; }
+    static thread_local std::vector<float> t_cscratch;
+    const int ng = (int) groups.size();
+    int gi = 0;
+    while (gi < ng) {
+        const int rb_start = gi;
+        int rows_acc = 0;
+        while (gi < ng && (rows_acc == 0 || rows_acc + groups[gi].nr <= ROWBLOCK_ROWS)) {
+            rows_acc += groups[gi].nr;
+            gi++;
+        }
+        const int rb_end = gi;
+        const int rstart = groups[rb_start].r0;
+        const int rend = groups[rb_end - 1].r0 + groups[rb_end - 1].nr;
+        const int nrows = rend - rstart;
+        t_cscratch.resize((size_t) nrows * (size_t) m);
+        eb_zero_f32(t_cscratch.data(), (size_t) nrows * (size_t) m);
+        for (int cidx = 0; cidx < h->nchunks; ++cidx) {
+            const int kc = (int) h->chunk_l[cidx];
+            const long ls = h->chunk_pl[cidx];
+            const float * sa_ci = packed_w + (size_t) ls * (size_t) N + (size_t) kc * (size_t) ab->prefix_cols;
+            const float * A_ci = A_src + (size_t) (row_start + rstart) * (size_t) K + (size_t) ls;
+            for (int nr : { 6, 4, 2, 1 }) {
+                eb_dispatch_class(sa_ci, tm, groups, rb_start, rb_end, mb, kc, K, m, A_ci,
+                                  t_cscratch.data(), rstart, rstart, nr);
+            }
+        }
+        for (int rr = 0; rr < nrows; ++rr) {
+            eb_copy_f32(Cbase + (size_t) (rstart + rr) * (size_t) N,
+                        t_cscratch.data() + (size_t) rr * (size_t) m, (size_t) m);
+        }
+    }
+}
+
+// One task: one (ablock, row piece) output tile for the chunks [g0, g1).
+static void eb_run_task(const ws_header * h, int abi, int pci, bool own, long K, long N,
+        const float * A_src, float * C, const float * packed_w) {
+    static constexpr int ROWBLOCK_ROWS = 96;
+    const ablock_t * ab = &h->ablocks[abi];
+    const piece_t * pc = &h->pieces[pci];
+    const int m = (int) ab->width;
+    const int mb = m / 8;
+    float * Cbase = C + (size_t) pc->start * (size_t) N + (size_t) ab->is;
+    static thread_local std::vector<eb_row_group> groups;
+    groups.clear();
+    eb_build_task_rows((long) m, pc->width, own, groups);
+    static thread_local std::vector<float> t_cscratch;
+    const int ng = (int) groups.size();
+    int gi = 0;
+    while (gi < ng) {
+        const int rb_start = gi;
+        int rows_acc = 0;
+        while (gi < ng && (rows_acc == 0 || rows_acc + groups[gi].nr <= ROWBLOCK_ROWS)) {
+            rows_acc += groups[gi].nr;
+            gi++;
+        }
+        const int rb_end = gi;
+        const int rstart = groups[rb_start].r0;
+        const int rend = groups[rb_end - 1].r0 + groups[rb_end - 1].nr;
+        const int nrows = rend - rstart;
+        t_cscratch.resize((size_t) nrows * (size_t) m);
+        eb_zero_f32(t_cscratch.data(), (size_t) nrows * (size_t) m);
+        uint64_t keys_tm[128];
+        int keys_nr[128];
+        int nk = 0;
+        for (int j = rb_start; j < rb_end; ++j) {
+            int nr = groups[j].nr;
+            const uint64_t tm = groups[j].tmask;
+            if (nr == 8) nr = 4;
+            bool found = false;
+            for (int q = 0; q < nk; ++q) {
+                if (keys_tm[q] == tm && keys_nr[q] == nr) { found = true; break; }
+            }
+            if (!found) {
+                if (nk >= 128) break;
+                keys_tm[nk] = tm;
+                keys_nr[nk] = nr;
+                nk++;
+            }
+        }
+        for (int cidx = 0; cidx < h->nchunks; ++cidx) {
+            const int kc = (int) h->chunk_l[cidx];
+            const long ls = h->chunk_pl[cidx];
+            const float * sa_ci = packed_w + (size_t) ls * (size_t) N + (size_t) kc * (size_t) ab->prefix_cols;
+            const float * A_ci = A_src + (size_t) (pc->start + rstart) * (size_t) K + (size_t) ls;
+            for (int q = 0; q < nk; ++q) {
+                eb_dispatch_class(sa_ci, keys_tm[q], groups, rb_start, rb_end, mb, kc, K, m, A_ci,
+                                  t_cscratch.data(), rstart, rstart, keys_nr[q]);
+            }
+        }
+        for (int r = 0; r < nrows; ++r) {
+            eb_copy_f32(Cbase + (size_t) (rstart + r) * (size_t) N,
+                        t_cscratch.data() + (size_t) r * (size_t) m, (size_t) m);
+        }
+    }
+}
+
+void run_driver_custom(ws_header * h, const ggml_compute_params * params, int M, int N, int K,
+                float * A, float * C, float * packed_w, float * bbuf,
+                float * act_packed, bool full_layout, bool prepacked) {
+    (void) params; (void) bbuf; (void) act_packed; (void) full_layout; (void) prepacked;
+    const int nablocks = h->nablocks;
+    const int npieces = h->npieces;
+    int * comp_ctr = (int *) &h->comp_ctr;
+    const int comp_tasks = h->uniform_ok ? h->uniform_ntasks : nablocks * npieces;
+    int task;
+    while (next_task(comp_ctr, comp_tasks, task)) {
+        if (h->uniform_ok) {
+            const eb_task_t & ut = h->uniform_tasks[task];
+            eb_run_uniform_task(h, ut.abi, ut.r0, ut.rows, ut.tm, N, K, A, C, packed_w);
+        } else {
+            const int abi = task % nablocks;
+            const int psi = task / nablocks;
+            const ablock_t * ab = &h->ablocks[abi];
+            const piece_t * pc = &h->pieces[psi];
+            const bool own = (pc->region == ab->ci && ab->is == h->cb[ab->ci]);
+            eb_run_task(h, abi, psi, own, K, N, A, C, packed_w);
+        }
+    }
+}
+
+#endif // GGML_EXACT_BLAS_CUSTOM_SGEMM
+
+void run_driver(ws_header * h, const ggml_compute_params * params, int M, int N, int K,
+                float * A, float * C, float * packed_w, float * bbuf,
+                float * act_packed, bool full_layout, bool prepacked) {
+#ifdef GGML_EXACT_BLAS_CUSTOM_SGEMM
+    if (h->custom_ok) {
+        run_driver_custom(h, params, M, N, K, A, C, packed_w, bbuf, act_packed, full_layout, prepacked);
+        return;
+    }
+#endif
+    run_driver_legacy(h, params, M, N, K, A, C, packed_w, bbuf, act_packed, full_layout, prepacked);
+}
+
 // Packs the f32 weights (N x K) into `pbuf` with OpenBLAS's incopy, one task per (K chunk, ablock). Every thread of the team calls it.
 void pack_weight_tasks(ws_header * h, float * w, float * pbuf, int N, int K) {
     const int total_tasks = h->nchunks * h->nablocks;
@@ -673,7 +1223,8 @@ std::mutex      g_verify_mutex;
 // Returns the number of differing result elements, or -1 when the comparison could not be run.
 long verify_replica(int nt) {
     // 20 tokens per thread plus one: the thread partitions of the known OpenBLAS variants (partition widths rounded to 1, 8 or 16) differ for it.
-    const int M = 20 * nt + 1;
+    // 128 tokens additionally exercises the uniform-row custom executor used by real short-sequence batches.
+    const int shapes[] = { 20 * nt + 1, 128 };
     const int N = 1024;
     const int K = 1024;
 
@@ -687,67 +1238,76 @@ long verify_replica(int nt) {
     };
 
     const int nchunks = fill_chunks(K, h->chunk_l, h->chunk_pl);
-    if (nchunks <= 0 || !prepare_driver(h, M, N, nt)) return give_up();
+    if (nchunks <= 0) return give_up();
     h->nchunks = nchunks;
 
-    const size_t n_w = (size_t) N * (size_t) K;
-    const size_t n_a = (size_t) M * (size_t) K;
-    const size_t n_c = (size_t) M * (size_t) N;
-    const size_t n_b = max_group_floats(h->chunk_l, nchunks, (size_t) M);
+    long total_differ = 0;
+    double total_ms = 0.0;
+    for (int si = 0; si < 2; ++si) {
+        const int M = shapes[si];
+        if (!prepare_driver(h, M, N, nt)) return give_up();
 
-    float * w      = alloc_f32(n_w);
-    float * packed = alloc_f32(n_w);
-    float * a      = alloc_f32(n_a);
-    float * c_rep  = alloc_f32(n_c);
-    float * c_ref  = alloc_f32(n_c);
-    float * bbuf   = alloc_f32(n_b);
-    if (!w || !packed || !a || !c_rep || !c_ref || !bbuf) {
+        const size_t n_w = (size_t) N * (size_t) K;
+        const size_t n_a = (size_t) M * (size_t) K;
+        const size_t n_c = (size_t) M * (size_t) N;
+        const size_t n_b = max_group_floats(h->chunk_l, nchunks, (size_t) M);
+
+        float * w      = alloc_f32(n_w);
+        float * packed = alloc_f32(n_w);
+        float * a      = alloc_f32(n_a);
+        float * c_rep  = alloc_f32(n_c);
+        float * c_ref  = alloc_f32(n_c);
+        float * bbuf   = alloc_f32(n_b);
+        if (!w || !packed || !a || !c_rep || !c_ref || !bbuf) {
+            free_f32(w); free_f32(packed); free_f32(a); free_f32(c_rep); free_f32(c_ref); free_f32(bbuf);
+            return give_up();
+        }
+
+        // deterministic pseudo random inputs in [-1, 1): plain values, so that the comparison only sees the summation order
+        uint32_t x = 0x9e3779b9u;
+        auto next_float = [&x]() -> float {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            return (float) (x >> 8) * (1.0f / 8388608.0f) - 1.0f;
+        };
+        for (size_t i = 0; i < n_w; ++i) w[i] = next_float();
+        for (size_t i = 0; i < n_a; ++i) a[i] = next_float();
+
+        const auto t0 = std::chrono::steady_clock::now();
+
+        h->wpack_ctr = 0;
+        pack_weight_tasks(h, w, packed, N, K);
+
+        ggml_compute_params solo = {};
+        solo.nth = 1;
+        solo.nth_logical = nt;
+        h->pack_ctr = 0;
+        h->comp_ctr = 0;
+        run_driver(h, &solo, M, N, K, a, c_rep, packed, bbuf, nullptr, false, false);
+
+        {
+            std::lock_guard<std::mutex> lock(g_blas_mutex);
+            const int prev = blas_threads_set(nt);
+            g_lib.cblas_sgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_TRANS, M, N, K, 1.0f, a, K, w, K, 0.0f, c_ref, N);
+            blas_threads_restore(prev, nt);
+        }
+
+        long n_differ = 0;
+        for (size_t i = 0; i < n_c; ++i) {
+            if (memcmp(&c_rep[i], &c_ref[i], sizeof(float)) != 0) n_differ++;
+        }
+        total_differ += n_differ;
+        total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
         free_f32(w); free_f32(packed); free_f32(a); free_f32(c_rep); free_f32(c_ref); free_f32(bbuf);
-        return give_up();
     }
 
-    // deterministic pseudo random inputs in [-1, 1): plain values, so that the comparison only sees the summation order
-    uint32_t x = 0x9e3779b9u;
-    auto next_float = [&x]() -> float {
-        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-        return (float) (x >> 8) * (1.0f / 8388608.0f) - 1.0f;
-    };
-    for (size_t i = 0; i < n_w; ++i) w[i] = next_float();
-    for (size_t i = 0; i < n_a; ++i) a[i] = next_float();
-
-    const auto t0 = std::chrono::steady_clock::now();
-
-    pack_weight_tasks(h, w, packed, N, K);
-
-    ggml_compute_params solo = {};
-    solo.nth = 1;
-    solo.nth_logical = nt;
-    h->pack_ctr = 0;
-    h->comp_ctr = 0;
-    run_driver(h, &solo, M, N, K, a, c_rep, packed, bbuf, nullptr, false, false);
-
-    {
-        std::lock_guard<std::mutex> lock(g_blas_mutex);
-        const int prev = blas_threads_set(nt);
-        g_lib.cblas_sgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_TRANS, M, N, K, 1.0f, a, K, w, K, 0.0f, c_ref, N);
-        blas_threads_restore(prev, nt);
-    }
-
-    long n_differ = 0;
-    for (size_t i = 0; i < n_c; ++i) {
-        if (memcmp(&c_rep[i], &c_ref[i], sizeof(float)) != 0) n_differ++;
-    }
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-
-    free_f32(w); free_f32(packed); free_f32(a); free_f32(c_rep); free_f32(c_ref); free_f32(bbuf);
-
-    if (n_differ == 0) {
-        GGML_LOG_INFO("exact_blas: replicated OpenBLAS sgemm driver verified bit-exact for %d threads (%.1f ms)\n", nt, ms);
+    if (total_differ == 0) {
+        GGML_LOG_INFO("exact_blas: replicated OpenBLAS sgemm driver verified bit-exact for %d threads (%.1f ms)\n", nt, total_ms);
     } else {
-        GGML_LOG_WARN("exact_blas: replicated OpenBLAS sgemm driver differs from cblas_sgemm for %d threads (%ld of %ld elements), using cblas_sgemm\n",
-                      nt, n_differ, (long) n_c);
+        GGML_LOG_WARN("exact_blas: replicated OpenBLAS sgemm driver differs from cblas_sgemm for %d threads (%ld mismatching elements), using cblas_sgemm\n",
+                      nt, total_differ);
     }
-    return n_differ;
+    return total_differ;
 }
 
 // True when the replicated driver reproduces cblas_sgemm of the loaded library for `nt` threads. The first call for a thread count runs the
@@ -950,6 +1510,8 @@ void ggml_cpu_exact_blas_mul_mat(const struct ggml_compute_params * params, stru
         h->act_prepacked = 0;
         h->supported = 0;
         h->nchunks = 0;
+        h->custom_ok = 0;
+        h->uniform_ok = 0;
 
         const bool weight_leaf = is_weight_leaf(src0);
         float * w = nullptr;
@@ -1002,13 +1564,18 @@ void ggml_cpu_exact_blas_mul_mat(const struct ggml_compute_params * params, stru
                 }
             }
         }
-        if (h->supported) {
+        if (h->supported && h->custom_ok) {
+            h->act_packed = nullptr;
+            h->act_full_layout = 0;
+            h->act_prepacked = 0;
+        } else if (h->supported) {
             const size_t act_floats = (size_t) M * (size_t) K;
             if (act_floats * sizeof(float) <= ACT_CACHE_MAX_BYTES) {
                 act_cache_t & c = t_act_cache;
                 const uint64_t epoch = g_graph_epoch.load(std::memory_order_relaxed);
+                const bool custom_layout = h->custom_ok != 0;
                 if (c.valid && c.epoch == epoch && c.tensor == src1 && c.M == M && c.K == K &&
-                    c.nt == logical && c.nchunks == h->nchunks) {
+                    c.nt == logical && c.nchunks == h->nchunks && c.custom_layout == custom_layout) {
                     h->act_packed = c.buf;
                     h->act_full_layout = 1;
                     h->act_prepacked = 1;
@@ -1021,6 +1588,7 @@ void ggml_cpu_exact_blas_mul_mat(const struct ggml_compute_params * params, stru
                         c.K = K;
                         c.nt = logical;
                         c.nchunks = h->nchunks;
+                        c.custom_layout = custom_layout;
                         c.valid = false;
                         h->act_packed = b;
                         h->act_full_layout = 1;

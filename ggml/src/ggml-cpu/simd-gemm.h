@@ -30,26 +30,36 @@ static inline void simd_gemm_ukernel(
     static constexpr int KN = GGML_F32_EPR;
 
     GGML_F32_VEC acc[RM][RN];
+    const float * ap[RM];
+    #pragma GCC unroll 16
     for (int64_t i = 0; i < RM; i++) {
+        ap[i] = A + i * K;
+        #pragma GCC unroll 8
         for (int r = 0; r < RN; r++) {
             acc[i][r] = GGML_F32_VEC_LOAD(C + i * N + r * KN);
         }
     }
 
+    #pragma GCC unroll 2
     for (int64_t kk = 0; kk < K; kk++) {
         GGML_F32_VEC Bv[RN];
+        #pragma GCC unroll 8
         for (int r = 0; r < RN; r++) {
             Bv[r] = GGML_F32_VEC_LOAD(B + kk * N + r * KN);
         }
+        #pragma GCC unroll 16
         for (int64_t i = 0; i < RM; i++) {
-            GGML_F32_VEC p = GGML_F32_VEC_SET1(A[i * K + kk]);
+            GGML_F32_VEC p = GGML_F32_VEC_SET1(ap[i][kk]);
+            #pragma GCC unroll 8
             for (int r = 0; r < RN; r++) {
                 acc[i][r] = GGML_F32_VEC_FMA(acc[i][r], Bv[r], p);
             }
         }
     }
 
+    #pragma GCC unroll 16
     for (int64_t i = 0; i < RM; i++) {
+        #pragma GCC unroll 8
         for (int r = 0; r < RN; r++) {
             GGML_F32_VEC_STORE(C + i * N + r * KN, acc[i][r]);
         }

@@ -2604,6 +2604,9 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = ggml_nelements(node) >= 262144 ? n_threads : 1;
             } break;
         case GGML_OP_SCALE:
+            {
+                n_tasks = n_threads;
+            } break;
         case GGML_OP_SET:
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
@@ -3331,7 +3334,14 @@ struct ggml_cplan ggml_graph_plan(
 
                         // Tiled flash attention scratch (tile sizes defined in common.h)
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding
-                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK + 7*(int64_t)GGML_FA_SCRATCH_PAD)*n_tasks + 64;
+                        // Plus the shared packed K/V buffer used by the head-shared path:
+                        // one KV head worth of transposed K tiles and f32 V rows.
+                        const int64_t n_kv_rows = node->src[1]->ne[1];
+                        const int64_t n_kv_heads = node->src[1]->ne[2];
+                        const int64_t kv_pad = ((n_kv_rows + GGML_FA_TILE_KV - 1) / GGML_FA_TILE_KV) * GGML_FA_TILE_KV;
+                        const size_t nbuf = ggml_is_numa() ? 2 : 1;
+                        const size_t prepack = sizeof(float)*(nbuf * (size_t) n_kv_heads * (size_t) kv_pad*(DK + DV) + 16) + 256;
+                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK + 7*(int64_t)GGML_FA_SCRATCH_PAD)*n_tasks + 64 + prepack;
 
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
@@ -3776,6 +3786,14 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
+        // The exact BLAS team binds thread 0 as well, so every physical core carries exactly one worker. Thread 0 is the
+        // caller's thread: its original affinity is restored when the graph compute ends.
+        bool restore_caller_affinity = false;
+        cpu_set_t saved_caller_affinity;
+        if (cplan->exact_blas && !ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask) &&
+            sched_getaffinity(0, sizeof(saved_caller_affinity), &saved_caller_affinity) == 0) {
+            restore_caller_affinity = true;
+        }
         #pragma omp parallel num_threads(n_threads)
         {
             #pragma omp single
@@ -3791,12 +3809,15 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             ggml_thread_apply_priority(threadpool->prio);
             if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
                 ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
-            } else if (ith > 0 && cplan->exact_blas) {
-                // bind the workers only, and only for a plan that runs the exact BLAS path: thread 0 is the caller's own thread and keeps its
-                // affinity, and backends that did not switch the path on keep the placement they had
+            } else if (cplan->exact_blas) {
+                // bind all team threads, including the caller's thread 0, only for a plan that runs the exact BLAS
+                // path: backends that did not switch the path on keep the placement they had
                 ggml_cpu_autobind_thread(ith, n_threads);
             }
             ggml_graph_compute_thread(&threadpool->workers[ith]);
+        }
+        if (restore_caller_affinity) {
+            sched_setaffinity(0, sizeof(saved_caller_affinity), &saved_caller_affinity);
         }
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
