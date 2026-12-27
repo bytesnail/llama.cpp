@@ -318,9 +318,10 @@ static bool run_inplace_weight_case(ggml_backend_t backend, int flags, bool drop
 
 // Flash attention on the tiled CPU path (prefill sizes): every query row accumulates its K/V range on its own, so the
 // result must be identical for every thread count. The causal mask takes the mask-interval fast path of the CPU backend,
-// the sparse mask with finite values takes the generic one.
-static bool run_flash_attn_case(int nthreads, std::mt19937 & rng) {
-    const int64_t n_q = 200, n_kv = 1000, DK = 128, DV = 128, n_head = 4, n_head_kv = 2;
+// the sparse mask with finite values takes the generic one. n_kv = 1024 (a multiple of the 64-row KV tile) additionally
+// enables the head-shared prepacked path for multi-thread runs; n_kv = 1000 exercises a padded mask.
+static bool run_flash_attn_case(int nthreads, std::mt19937 & rng, int64_t n_kv) {
+    const int64_t n_q = 200, DK = 128, DV = 128, n_head = 4, n_head_kv = 2;
     const int64_t n_kv_pad = (n_kv + 63) / 64 * 64; // llama.cpp pads the mask rows like this
     struct ggml_init_params ip = { 128u * 1024 * 1024, nullptr, false };
     struct ggml_context * ctx = ggml_init(ip);
@@ -407,7 +408,7 @@ int main(int argc, char ** argv) {
 
     // needs no OpenBLAS: runs on every machine
     printf("--- flash attention on the tiled CPU path\n");
-    if (!run_flash_attn_case(nthreads, rng)) {
+    if (!run_flash_attn_case(nthreads, rng, 1024) || !run_flash_attn_case(nthreads, rng, 1000)) {
         ++g_failures;
     }
 

@@ -18,6 +18,10 @@ void ggml_cpu_exact_blas_backend_notify(int enabled);
 // Drops every cached weight copy while the path stays enabled (see above).
 void ggml_cpu_exact_blas_drop_weights(void);
 
+// Locks (locked != 0) or unlocks the mutex that guards the process-wide OpenBLAS thread count, shared with the
+// ggml-blas backend so its cblas_sgemm calls cannot interleave with the exact path's set/sgemm/restore.
+void ggml_cpu_exact_blas_blas_thread_lock(int locked);
+
 // True when a CPU backend has the exact path switched on and the OpenBLAS runtime it needs is available on this machine.
 // The replicated driver is compared with the real cblas_sgemm once per thread count before its first use; on a difference the real call is used.
 bool ggml_cpu_exact_blas_is_enabled(void);

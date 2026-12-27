@@ -2,8 +2,8 @@
 
 #include <cassert>
 
-// precomputed gelu table for f16 (128 KB)
-ggml_fp16_t ggml_table_gelu_f16[1 << 16];
+// precomputed gelu table for f16 (128 KB), plus two zero entries read by the 4-byte AVX2 gather at index 0xffff
+ggml_fp16_t ggml_table_gelu_f16[(1 << 16) + 2];
 
 // precomputed quick gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];

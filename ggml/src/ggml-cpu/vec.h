@@ -57,8 +57,9 @@ extern "C" {
 // global data
 //
 
-// precomputed gelu table for f16 (128 KB)
-extern ggml_fp16_t ggml_table_gelu_f16[1 << 16];
+// precomputed gelu table for f16 (128 KB). Two zero entries are appended so the AVX2
+// i32gather in ggml_vec_gelu_f32/ggml_vec_geglu_f32 can read a full 4 bytes for index 0xffff.
+extern ggml_fp16_t ggml_table_gelu_f16[(1 << 16) + 2];
 
 // precomputed quick gelu table for f16 (128 KB)
 extern ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];

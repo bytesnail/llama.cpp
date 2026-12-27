@@ -227,10 +227,13 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
 
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
+    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+
+    // the cached plan keeps its work buffer: exact_blas on a plan built while disabled is skipped by the
+    // workspace size check in ggml_compute_forward_mul_mat
+    cpu_plan->cplan.exact_blas = cpu_ctx->exact_blas ? 1 : 0;
 
     return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
-
-    GGML_UNUSED(backend);
 }
 
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -881,6 +884,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_exact_blas_drop_weights") == 0) {
         return (void *)ggml_backend_cpu_exact_blas_drop_weights;
+    }
+    if (strcmp(name, "ggml_backend_cpu_blas_thread_lock") == 0) {
+        return (void *)ggml_cpu_exact_blas_blas_thread_lock;
     }
 
     // threadpool - TODO:  move to ggml-base

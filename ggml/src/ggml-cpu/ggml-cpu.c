@@ -600,44 +600,66 @@ static struct ggml_state g_state = {0};
 
 // Lightweight atomic barrier that never sleeps (spins, then yields on Linux). The exact BLAS path calls it directly on every build for its
 // short, frequent barriers; everything else keeps ggml_barrier so OpenMP waiters can sleep. Without OpenMP ggml_barrier is this barrier as well.
+#if defined(_MSC_VER)
+static __declspec(thread) int g_ggml_spin_ith = -1;
+#else
 static __thread int g_ggml_spin_ith = -1;
+#endif
+static inline void ggml_barrier_spin_wait_step(int * spin) {
+    if (++*spin < 200000) {
+        ggml_thread_cpu_relax();
+    } else {
+#ifdef __linux__
+        sched_yield();
+#else
+        ggml_thread_cpu_relax();
+#endif
+    }
+}
 void ggml_barrier_spin(struct ggml_threadpool * tp) {
     const int spin_n = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     const int spin_ith = g_ggml_spin_ith;
     if (spin_n >= 2 && spin_n <= GGML_BARRIER_SPIN_SLOTS && spin_ith >= 0 && spin_ith < spin_n) {
         const int passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
-        const int tag = passed + 1;
+        // unsigned arithmetic: n_barrier_passed wraps after 2^31 barriers in a long-running process
+        const uint32_t passed_u = (uint32_t) passed;
+        const uint32_t tag = passed_u + 1u;
         if (spin_ith == 0) {
             const int gsz = 4;
             const int first_end = spin_n < gsz ? spin_n : gsz;
             for (int j = 1; j < first_end; ++j) {
-                while (atomic_load_explicit(&tp->barrier_arrive[j].v, memory_order_acquire) != tag) {
-                    ggml_thread_cpu_relax();
+                int spin = 0;
+                while ((uint32_t) atomic_load_explicit(&tp->barrier_arrive[j].v, memory_order_acquire) != tag) {
+                    ggml_barrier_spin_wait_step(&spin);
                 }
             }
             const int ngroups = (spin_n + gsz - 1) / gsz;
             for (int g = 1; g < ngroups; ++g) {
-                while (atomic_load_explicit(&tp->barrier_group[g].v, memory_order_acquire) != tag) {
-                    ggml_thread_cpu_relax();
+                int spin = 0;
+                while ((uint32_t) atomic_load_explicit(&tp->barrier_group[g].v, memory_order_acquire) != tag) {
+                    ggml_barrier_spin_wait_step(&spin);
                 }
             }
-            atomic_store_explicit(&tp->n_barrier_passed, tag, memory_order_release);
+            atomic_store_explicit(&tp->n_barrier_passed, (int) tag, memory_order_release);
         } else if ((spin_ith & 3) == 0) {
             const int gsz = 4;
             const int end = spin_ith + gsz < spin_n ? spin_ith + gsz : spin_n;
             for (int j = spin_ith + 1; j < end; ++j) {
-                while (atomic_load_explicit(&tp->barrier_arrive[j].v, memory_order_acquire) != tag) {
-                    ggml_thread_cpu_relax();
+                int spin = 0;
+                while ((uint32_t) atomic_load_explicit(&tp->barrier_arrive[j].v, memory_order_acquire) != tag) {
+                    ggml_barrier_spin_wait_step(&spin);
                 }
             }
-            atomic_store_explicit(&tp->barrier_group[spin_ith >> 2].v, tag, memory_order_release);
-            while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == passed) {
-                ggml_thread_cpu_relax();
+            atomic_store_explicit(&tp->barrier_group[spin_ith >> 2].v, (int) tag, memory_order_release);
+            int spin = 0;
+            while ((uint32_t) atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == passed_u) {
+                ggml_barrier_spin_wait_step(&spin);
             }
         } else {
-            atomic_store_explicit(&tp->barrier_arrive[spin_ith].v, tag, memory_order_release);
-            while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == passed) {
-                ggml_thread_cpu_relax();
+            atomic_store_explicit(&tp->barrier_arrive[spin_ith].v, (int) tag, memory_order_release);
+            int spin = 0;
+            while ((uint32_t) atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == passed_u) {
+                ggml_barrier_spin_wait_step(&spin);
             }
         }
         return;
@@ -664,15 +686,7 @@ void ggml_barrier_spin(struct ggml_threadpool * tp) {
     // wait for other threads (adaptive spin to stay responsive under oversubscription)
     int spin = 0;
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == n_passed) {
-        if (++spin < 200000) {
-            ggml_thread_cpu_relax();
-        } else {
-#ifdef __linux__
-            sched_yield();
-#else
-            ggml_thread_cpu_relax();
-#endif
-        }
+        ggml_barrier_spin_wait_step(&spin);
     }
 
     // exit barrier (full seq-cst fence)
@@ -3388,6 +3402,7 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t n_kv_heads = node->src[1]->ne[2];
                         const int64_t kv_pad = ((n_kv_rows + GGML_FA_TILE_KV - 1) / GGML_FA_TILE_KV) * GGML_FA_TILE_KV;
                         int fa_numa_nodes = 0;
+#if defined(__linux__)
                         {
                             struct stat numa_st;
                             for (int q = 0; q < 8; ++q) {
@@ -3397,7 +3412,9 @@ struct ggml_cplan ggml_graph_plan(
                                 else break;
                             }
                         }
-                        const size_t nbuf = fa_numa_nodes == 2 ? 2 : 1;
+#endif
+                        // the prepacked path needs a team; a single thread runs the per-thread tiled path
+                        const size_t nbuf = (fa_numa_nodes == 2 && n_threads > 1) ? 2 : 1;
                         const size_t prepack = sizeof(float)*(nbuf * (size_t) n_kv_heads * ((size_t) kv_pad*(DK + DV) + (size_t) (kv_pad / GGML_FA_TILE_KV) * (size_t) (DK * 16 + GGML_FA_TILE_KV * 16)) + 16) + 256;
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK + 7*(int64_t)GGML_FA_SCRATCH_PAD)*n_tasks + 64 + prepack;
 
@@ -3486,23 +3503,32 @@ static int ggml_cpu_try_fuse_ops(
 
     if (node->op == GGML_OP_MUL_MAT && params->exact_blas &&
             ggml_cpu_exact_blas_eligible(node) && node_n + 1 < cgraph->n_nodes &&
+            params->wsize >= ggml_cpu_exact_blas_workspace_size(node) &&
             node->ne[2] == 1 && node->ne[3] == 1 &&
             node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
             node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1) {
         struct ggml_tensor * epi = cgraph->nodes[node_n + 1];
         const bool is_glu = epi->op == GGML_OP_GLU;
         const bool is_add = epi->op == GGML_OP_ADD;
-        if ((is_glu || is_add) && epi->type == GGML_TYPE_F32 && ggml_is_contiguous(epi) &&
-                epi->src[0] != NULL && epi->src[1] != NULL &&
-                (epi->src[0] == node || epi->src[1] == node) &&
-                epi->ne[2] == 1 && epi->ne[3] == 1 &&
-                (!is_glu || ggml_get_op_params_i32(epi, 1) == 0)) {
+        if (is_glu || is_add) {
+            // The fused kernel writes only the epilogue output, so the mul_mat output must not be
+            // read anywhere else: the subgraph check covers its use count and OUTPUT flag, and the
+            // COMPUTE flag of the epilogue.
+            const int sub_idxs[2] = { node_n, node_n + 1 };
+            const enum ggml_op sub_ops[2] = { GGML_OP_MUL_MAT, is_glu ? GGML_OP_GLU : GGML_OP_ADD };
+            const int sub_outs[1] = { node_n + 1 };
             const struct ggml_tensor * other = (epi->src[0] == node) ? epi->src[1] : epi->src[0];
             const enum ggml_glu_op gop = is_glu ? ggml_get_glu_op(epi) : GGML_GLU_OP_SWIGLU;
-            if (other != node && other->type == GGML_TYPE_F32 && ggml_is_contiguous(other) &&
+            if (epi->type == GGML_TYPE_F32 && ggml_is_contiguous(epi) && ggml_is_contiguous(node) &&
+                    epi->src[0] != NULL && epi->src[1] != NULL &&
+                    (epi->src[0] == node || epi->src[1] == node) &&
+                    epi->ne[2] == 1 && epi->ne[3] == 1 &&
+                    (!is_glu || ggml_get_op_params_i32(epi, 1) == 0) &&
+                    other != NULL && other != node && other->type == GGML_TYPE_F32 && ggml_is_contiguous(other) &&
                     other->ne[2] == 1 && other->ne[3] == 1 &&
                     ggml_are_same_shape(other, node) && ggml_are_same_shape(epi, node) &&
-                    (!is_glu || gop == GGML_GLU_OP_SWIGLU || gop == GGML_GLU_OP_GEGLU)) {
+                    (!is_glu || gop == GGML_GLU_OP_SWIGLU || gop == GGML_GLU_OP_GEGLU) &&
+                    ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 2, sub_ops, sub_outs, 1)) {
                 ggml_cpu_exact_blas_mul_mat_epi(params, node, epi);
                 return 1;
             }
@@ -3520,9 +3546,12 @@ static int ggml_cpu_try_fuse_ops(
             const struct ggml_tensor * mul_w = (mul_node->src[0] == node) ? mul_node->src[1] : mul_node->src[0];
             const int rope_mode = ((const int32_t *) rope_node->op_params)[2];
             if ((mul_node->src[0] == node || mul_node->src[1] == node) &&
+                mul_node->src[0] != mul_node->src[1] &&
                 rope_node->src[0] == mul_node &&
-                node->src[0]->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 &&
-                rope_node->type == GGML_TYPE_F32 && mul_w->type == GGML_TYPE_F32 &&
+                rope_node->src[2] != node && rope_node->src[2] != mul_node &&
+                node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                mul_node->type == GGML_TYPE_F32 &&
+                rope_node->type == GGML_TYPE_F32 && mul_w != NULL && mul_w->type == GGML_TYPE_F32 &&
                 mul_w->nb[0] == sizeof(float) && node->src[0]->nb[0] == sizeof(float) &&
                 mul_w->ne[0] == node->ne[0] &&
                 ggml_are_same_shape(node, mul_node) && ggml_are_same_shape(node, rope_node) &&
@@ -3535,7 +3564,7 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
-    if (node->op == GGML_OP_RMS_NORM) {
+    if (node->op == GGML_OP_RMS_NORM && node_n + 2 < cgraph->n_nodes) {
         // RMS_NORM + MUL + ADD fusion (norm with weight followed by residual add)
         {
             const int sub_idxs[3] = { node_n, node_n + 1, node_n + 2 };
@@ -3549,12 +3578,16 @@ static int ggml_cpu_try_fuse_ops(
                 const struct ggml_tensor * add_r = (add_node->src[0] == mul_node)
                     ? add_node->src[1] : add_node->src[0];
                 if ((mul_node->src[0] == node || mul_node->src[1] == node) &&
+                    mul_node->src[0] != mul_node->src[1] &&
                     (add_node->src[0] == mul_node || add_node->src[1] == mul_node) &&
+                    add_node->src[0] != add_node->src[1] &&
+                    add_r != node &&
                     node->src[0]->type == GGML_TYPE_F32 &&
+                    node->type          == GGML_TYPE_F32 &&
                     mul_node->type      == GGML_TYPE_F32 &&
                     add_node->type      == GGML_TYPE_F32 &&
-                    mul_w->type         == GGML_TYPE_F32 &&
-                    add_r->type         == GGML_TYPE_F32 &&
+                    mul_w != NULL && mul_w->type == GGML_TYPE_F32 &&
+                    add_r != NULL && add_r->type == GGML_TYPE_F32 &&
                     mul_w->ne[0]        == node->ne[0]   &&
                     mul_w->nb[0]        == sizeof(float) &&
                     add_r->nb[0]        == sizeof(float) &&
@@ -3565,15 +3598,20 @@ static int ggml_cpu_try_fuse_ops(
                 }
             }
         }
+    }
+
+    if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
         if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
             struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
             const struct ggml_tensor * mul_w = (mul_node->src[0] == node)
                 ? mul_node->src[1] : mul_node->src[0];
-            if (node->src[0]->type  == GGML_TYPE_F32 &&
+            if (mul_node->src[0] != mul_node->src[1] &&
+                node->src[0]->type  == GGML_TYPE_F32 &&
+                node->type          == GGML_TYPE_F32 &&
                 mul_node->type      == GGML_TYPE_F32 &&
-                mul_w->type         == GGML_TYPE_F32 &&
+                mul_w != NULL && mul_w->type == GGML_TYPE_F32 &&
                 mul_w->ne[0]        == node->ne[0]   &&
                 mul_w->nb[0]        == sizeof(float)) {
 
@@ -3939,14 +3977,6 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
-        // The exact BLAS team binds thread 0 as well, so every physical core carries exactly one worker. Thread 0 is the
-        // caller's thread: its original affinity is restored when the graph compute ends.
-        bool restore_caller_affinity = false;
-        cpu_set_t saved_caller_affinity;
-        if (cplan->exact_blas && !ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask) &&
-            sched_getaffinity(0, sizeof(saved_caller_affinity), &saved_caller_affinity) == 0) {
-            restore_caller_affinity = true;
-        }
         #pragma omp parallel num_threads(n_threads)
         {
             #pragma omp single
@@ -3960,17 +3990,28 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             int ith = omp_get_thread_num();
 
             ggml_thread_apply_priority(threadpool->prio);
+#if defined(__linux__)
+            bool restore_my_affinity = false;
+            cpu_set_t saved_my_affinity;
+#endif
             if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
                 ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
             } else if (cplan->exact_blas) {
                 // bind all team threads, including the caller's thread 0, only for a plan that runs the exact BLAS
                 // path: backends that did not switch the path on keep the placement they had
+#if defined(__linux__)
+                restore_my_affinity = sched_getaffinity(0, sizeof(saved_my_affinity), &saved_my_affinity) == 0;
+#endif
                 ggml_cpu_autobind_thread(ith, n_threads);
             }
             ggml_graph_compute_thread(&threadpool->workers[ith]);
-        }
-        if (restore_caller_affinity) {
-            sched_setaffinity(0, sizeof(saved_caller_affinity), &saved_caller_affinity);
+            // OpenMP worker threads are reused across parallel regions: every thread restores its own affinity
+            // so the exact BLAS placement is not left behind for later non-exact parallel regions.
+#if defined(__linux__)
+            if (restore_my_affinity) {
+                sched_setaffinity(0, sizeof(saved_my_affinity), &saved_my_affinity);
+            }
+#endif
         }
     } else {
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);

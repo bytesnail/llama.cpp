@@ -44,6 +44,41 @@ static void ggml_backend_blas_set_num_threads(int n_threads) {
 #endif
 }
 
+// The exact BLAS orchestration in ggml-cpu changes the same process-wide OpenBLAS thread count under a mutex in
+// libggml-cpu; take the same mutex so a cblas_sgemm here cannot interleave with its set/sgemm/restore sequence.
+typedef void (* ggml_backend_blas_exact_lock_fn_t)(int locked);
+
+static ggml_backend_blas_exact_lock_fn_t ggml_backend_blas_exact_lock_fn(void) {
+    static ggml_backend_blas_exact_lock_fn_t fn = []() -> ggml_backend_blas_exact_lock_fn_t {
+        ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!dev_cpu) {
+            return nullptr;
+        }
+        ggml_backend_reg_t reg_cpu = ggml_backend_dev_backend_reg(dev_cpu);
+        if (!reg_cpu) {
+            return nullptr;
+        }
+        return (ggml_backend_blas_exact_lock_fn_t) ggml_backend_reg_get_proc_address(reg_cpu, "ggml_backend_cpu_blas_thread_lock");
+    }();
+    return fn;
+}
+
+struct ggml_backend_blas_exact_lock {
+    ggml_backend_blas_exact_lock_fn_t fn;
+    ggml_backend_blas_exact_lock() : fn(ggml_backend_blas_exact_lock_fn()) {
+        if (fn) {
+            fn(1);
+        }
+    }
+    ~ggml_backend_blas_exact_lock() {
+        if (fn) {
+            fn(0);
+        }
+    }
+    ggml_backend_blas_exact_lock(const ggml_backend_blas_exact_lock &) = delete;
+    ggml_backend_blas_exact_lock & operator=(const ggml_backend_blas_exact_lock &) = delete;
+};
+
 static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -132,6 +167,7 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
 #endif
     }
 
+    const ggml_backend_blas_exact_lock exact_lock;
     ggml_backend_blas_set_num_threads(ctx->n_threads);
 
     for (int64_t i13 = 0; i13 < ne13; i13++) {
@@ -212,6 +248,7 @@ static void ggml_backend_blas_out_prod(ggml_backend_blas_context * ctx, struct g
     float * b = (float *) ((char *) src0->data);
     float * c = (float *) ((char *) dst->data);
 
+    const ggml_backend_blas_exact_lock exact_lock;
     ggml_backend_blas_set_num_threads(ctx->n_threads);
 
     cblas_sgemm(CblasRowMajor, transposeA, CblasNoTrans, m, n, k, 1.0, a, lda, b, n, 0.0, c, n);

@@ -216,8 +216,11 @@ std::atomic<int> g_inflight{0};
 // example the transposed embedding matrix during pooling) are reused addresses
 // whose contents change every graph. Graph inputs and trainable parameters keep
 // their address while their content changes, so they are not cached either.
+// Tensors in a compute buffer can be rewritten by the scheduler (for example the
+// per-split input copies of ggml_backend_sched) while keeping their address.
 inline bool is_weight_leaf(const ggml_tensor * t) {
-    return t->src[0] == nullptr && !(t->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM));
+    return t->src[0] == nullptr && !(t->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM)) &&
+           !(t->buffer && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
 }
 
 thread_local std::vector<float> t_tmp_weight;
@@ -281,10 +284,12 @@ float * alloc_f32_node(size_t n, int node, size_t * mapped) { (void) node; *mapp
 
 // Frees the retired buffers when no running call can still read one. Must not be called by a thread that holds an in-flight unit.
 void free_retired_if_idle() {
-    if (g_inflight.load(std::memory_order_acquire) != 0) return;
     std::vector<f32_buf> dead;
     {
+        // The in-flight check must happen under the cache lock: a call that starts after the check but before the swap
+        // could otherwise still look up a buffer that this thread is about to release.
         std::lock_guard<std::mutex> lock(g_cache_mutex);
+        if (g_inflight.load(std::memory_order_acquire) != 0) return;
         dead.swap(g_retired);
     }
     for (const f32_buf & b : dead) {
@@ -549,14 +554,28 @@ bool plan_cache_get(int M, int N, int K, int nt, int team, ws_header * h) {
             memcpy(h->chunk_pl, e.chunk_pl, sizeof(long) * (size_t) e.nchunks);
             memcpy(h->cb, e.cb, sizeof(int) * (size_t) (e.pm + 1));
             memcpy(h->rb, e.rb, sizeof(int) * (size_t) (nt + 1));
-            memcpy(h->pieces, e.pieces.data(), sizeof(piece_t) * e.pieces.size());
-            memcpy(h->ablocks, e.ablocks.data(), sizeof(ablock_t) * e.ablocks.size());
-            memcpy(h->uniform_tasks, e.tasks.data(), sizeof(eb_task_t) * e.tasks.size());
-            for (int i = 0; i < e.nablocks; ++i) {
+            if (!e.pieces.empty()) {
+                memcpy(h->pieces, e.pieces.data(), sizeof(piece_t) * e.pieces.size());
+            }
+            if (!e.ablocks.empty()) {
+                memcpy(h->ablocks, e.ablocks.data(), sizeof(ablock_t) * e.ablocks.size());
+            }
+            if (!e.tasks.empty()) {
+                memcpy(h->uniform_tasks, e.tasks.data(), sizeof(eb_task_t) * e.tasks.size());
+            }
+            // panel_nsegs/panel_segs hold at most 128 entries and exist only when panel_ok is set (which
+            // requires nablocks <= 128); copy them only then, abis_sock covers all nablocks.
+            const int npanel = e.panel_ok ? (e.nablocks < (int) (sizeof(h->panel_nsegs) / sizeof(h->panel_nsegs[0]))
+                                                    ? e.nablocks
+                                                    : (int) (sizeof(h->panel_nsegs) / sizeof(h->panel_nsegs[0])))
+                                          : 0;
+            for (int i = 0; i < npanel; ++i) {
                 h->panel_nsegs[i] = e.panel_nsegs[i];
                 const int n = e.panel_nsegs[i];
                 const int off = e.pseg_off[i];
                 for (int j = 0; j < n; ++j) h->panel_segs[i][j] = e.panel_segs[off + j];
+            }
+            for (int i = 0; i < e.nablocks; ++i) {
                 h->abis_sock[i] = e.abis_sock[i];
             }
             return true;
@@ -1543,14 +1562,22 @@ void run_driver_custom(ws_header * h, const ggml_compute_params * params, int M,
     const int comp_tasks = h->uniform_ok ? h->uniform_ntasks : nablocks * npieces;
     int task = 0;
     if (h->uniform_ok && h->n_w_copies == 2 && h->tasks_s0 > 0 && h->tasks_s0 < h->uniform_ntasks) {
+        // The task list is split into the two sockets' halves so each socket reads only its own half of the packed
+        // weight copies. Prefer the own half, but drain the other half as well: a team whose threads all run on one
+        // socket (CPU affinity/cpuset) or that woke up on one socket before the others arrived must still finish
+        // every task. Both packed copies hold the same weights, so cross-socket work only costs some locality.
+        const int n0 = h->tasks_s0;
+        const int n1 = h->uniform_ntasks - h->tasks_s0;
         const bool s1 = current_numa_node() == 1;
-        int * ctr = s1 ? &h->comp_ctr_s1 : comp_ctr;
-        const int end = s1 ? h->uniform_ntasks - h->tasks_s0 : h->tasks_s0;
-        const int base = s1 ? h->tasks_s0 : 0;
-        while (next_task(ctr, end, task)) {
-            const eb_task_t & ut = h->uniform_tasks[base + task];
-            if (ut.nb > 0) eb_run_panel_task(h, ut.abi, ut.r0, ut.rows, ut.b0, ut.nb, N, K, A, C, packed_w);
-            else eb_run_uniform_task(h, ut.abi, ut.r0, ut.rows, ut.tm, N, K, A, C, packed_w);
+        const int bases[2] = { s1 ? n0 : 0, s1 ? 0 : n0 };
+        const int ends[2]  = { s1 ? n1 : n0, s1 ? n0 : n1 };
+        int * const ctrs[2] = { s1 ? &h->comp_ctr_s1 : comp_ctr, s1 ? comp_ctr : &h->comp_ctr_s1 };
+        for (int pass = 0; pass < 2; ++pass) {
+            while (next_task(ctrs[pass], ends[pass], task)) {
+                const eb_task_t & ut = h->uniform_tasks[bases[pass] + task];
+                if (ut.nb > 0) eb_run_panel_task(h, ut.abi, ut.r0, ut.rows, ut.b0, ut.nb, N, K, A, C, packed_w);
+                else eb_run_uniform_task(h, ut.abi, ut.r0, ut.rows, ut.tm, N, K, A, C, packed_w);
+            }
         }
         return;
     }
@@ -1796,6 +1823,19 @@ void ggml_cpu_exact_blas_drop_weights(void) {
 #endif
 }
 
+// Locks g_blas_mutex for the ggml-blas backend, whose cblas_sgemm calls also change the process-wide OpenBLAS thread count.
+void ggml_cpu_exact_blas_blas_thread_lock(int locked) {
+#ifdef GGML_CPU_EXACT_BLAS
+    if (locked) {
+        g_blas_mutex.lock();
+    } else {
+        g_blas_mutex.unlock();
+    }
+#else
+    GGML_UNUSED(locked);
+#endif
+}
+
 bool ggml_cpu_exact_blas_eligible(const struct ggml_tensor * dst) {
     if (g_enabled_backends.load(std::memory_order_relaxed) <= 0) return false;
 #ifdef GGML_CPU_EXACT_BLAS
@@ -1953,11 +1993,11 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
 
         // Small products never reach OpenBLAS's multi-thread driver: the plain cblas_sgemm fallback reproduces them.
         const bool small_product = (double) M * (double) N * (double) K <= SMP_THRESHOLD_MIN * GEMM_MULTITHREAD_THRESHOLD;
+        bool plan_ok = false;
         // A cached packed copy makes any f32 conversion of this call unnecessary.
         if (weight_leaf && fast_ok && !small_product) {
             long cl[MAX_CHUNKS], cp[MAX_CHUNKS];
             const int nchunks = fill_chunks(K, cl, cp);
-            bool plan_ok = false;
             if (nchunks > 0) {
                 if (plan_cache_get(M, N, K, logical, team, h)) {
                     plan_ok = true;
@@ -2005,7 +2045,8 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
             }
 
             // The replicated driver is prepared above: pack the weights for it as soon as their f32 form exists.
-            if (w && weight_leaf && fast_ok && h->nchunks > 0) {
+            // Without a valid plan h->pieces/ablocks/nablocks may be stale from an earlier call, so packing needs plan_ok.
+            if (w && plan_ok && weight_leaf && fast_ok && h->nchunks > 0) {
                 const size_t n_w = (size_t) N * (size_t) K;
                 float * pb0 = nullptr;
                 float * pb1 = nullptr;
