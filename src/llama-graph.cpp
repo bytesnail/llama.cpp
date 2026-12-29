@@ -455,6 +455,16 @@ std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cpa
     return llm_graph_pools_spans(cparams) ? llama_ubatch_get_spans(ubatch) : std::vector<llama_ubatch_span>();
 }
 
+bool llm_graph_input_mean::can_reuse(const llm_graph_params & params) {
+    bool res = true;
+
+    res &= mean != nullptr;
+    res &= mean->ne[0] == (int64_t) params.ubatch.n_tokens;
+    res &= mean->ne[1] == llm_graph_n_pooled(cparams, params.ubatch);
+
+    return res;
+}
+
 void llm_graph_input_mean::set_input(const llama_ubatch * ubatch) {
     if (cparams.embeddings   &&
        (cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN ||
@@ -511,6 +521,15 @@ void llm_graph_input_mean::set_input(const llama_ubatch * ubatch) {
             }
         }
     }
+}
+
+bool llm_graph_input_cls::can_reuse(const llm_graph_params & params) {
+    bool res = true;
+
+    res &= cls != nullptr;
+    res &= cls->ne[0] == llm_graph_n_pooled(cparams, params.ubatch);
+
+    return res;
 }
 
 void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
@@ -676,6 +695,35 @@ static void print_mask(const T * data, int64_t n_tokens, int64_t n_kv, int64_t n
         }
         LLAMA_LOG_DEBUG("\n");
     }
+}
+
+bool llm_graph_input_attn_no_cache::can_reuse(const llm_graph_params & params) {
+    const int64_t n_tokens = params.ubatch.n_tokens;
+    const int64_t n_kv     = GGML_PAD(n_tokens, 64);
+    const auto    type     = params.cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    bool res = true;
+
+    res &= params.cparams.flash_attn == cparams.flash_attn;
+    res &= params.cparams.causal_attn == cparams.causal_attn;
+    res &= self_attn_mask.raw != nullptr;
+    res &= self_attn_mask.raw->ne[0] == n_kv;
+    res &= self_attn_mask.raw->ne[1] == n_tokens;
+    res &= self_attn_mask.raw->ne[2] == 1;
+    res &= self_attn_mask.raw->ne[3] == 1;
+    res &= self_attn_mask.raw->type == type;
+
+    const bool has_swa = hparams.swa_type != LLAMA_SWA_TYPE_NONE;
+    res &= has_swa == (self_attn_mask_swa.raw != nullptr);
+    if (has_swa) {
+        res &= self_attn_mask_swa.raw->ne[0] == n_kv;
+        res &= self_attn_mask_swa.raw->ne[1] == n_tokens;
+        res &= self_attn_mask_swa.raw->ne[2] == 1;
+        res &= self_attn_mask_swa.raw->ne[3] == 1;
+        res &= self_attn_mask_swa.raw->type == type;
+    }
+
+    return res;
 }
 
 void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {

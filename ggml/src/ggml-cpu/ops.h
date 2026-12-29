@@ -45,6 +45,8 @@ void ggml_compute_forward_sigmoid_back(const struct ggml_compute_params * params
 void ggml_compute_forward_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
+void ggml_compute_forward_rms_norm_mul_permute12_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul, struct ggml_tensor * dst_cont);
+void ggml_compute_forward_mul_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_mul_pre, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
 void ggml_compute_forward_rms_norm_mul_add_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul, struct ggml_tensor * dst_add);
 void ggml_compute_forward_rms_norm_mul_rope_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul, struct ggml_tensor * dst_rope);
 void ggml_compute_forward_rms_norm_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);

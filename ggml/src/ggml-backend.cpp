@@ -10,6 +10,11 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -3172,8 +3177,38 @@ static const char * ggml_backend_cpu_buffer_type_get_name(ggml_backend_buffer_ty
     GGML_UNUSED(buft);
 }
 
+#if defined(__linux__) && defined(SYS_mbind)
+#ifndef MPOL_INTERLEAVE
+#define MPOL_INTERLEAVE 3
+#endif
+static void ggml_cpu_buffer_numa_interleave(void * ptr, size_t size) {
+    static int two_nodes = -1;
+    if (two_nodes < 0) {
+        two_nodes = 0;
+        FILE * f = fopen("/sys/devices/system/node/online", "r");
+        if (f) {
+            char buf[64];
+            if (fgets(buf, sizeof(buf), f) && strncmp(buf, "0-1", 3) == 0) two_nodes = 1;
+            fclose(f);
+        }
+    }
+    if (!two_nodes || size < (size_t) 4 * 1024 * 1024) return;
+    long ps = sysconf(_SC_PAGESIZE);
+    const size_t page = ps > 0 ? (size_t) ps : 4096;
+    const uintptr_t a = (uintptr_t) ptr;
+    const uintptr_t start = a & ~(uintptr_t) (page - 1);
+    const uintptr_t end = (a + size) & ~(uintptr_t) (page - 1);
+    if (end <= start) return;
+    unsigned long nodemask = 3UL;
+    (void) syscall(SYS_mbind, (void *) start, end - start, MPOL_INTERLEAVE, &nodemask, 64, 0);
+}
+#else
+static void ggml_cpu_buffer_numa_interleave(void * ptr, size_t size) { (void) ptr; (void) size; }
+#endif
+
 static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     void * data = ggml_aligned_malloc(size);
+    if (data != NULL) ggml_cpu_buffer_numa_interleave(data, size);
 
     if (data == NULL) {
         GGML_LOG_ERROR("%s: failed to allocate buffer of size %zu\n", __func__, size);

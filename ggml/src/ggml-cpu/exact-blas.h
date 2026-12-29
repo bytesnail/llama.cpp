@@ -43,6 +43,15 @@ void ggml_cpu_exact_blas_mul_mat(const struct ggml_compute_params * params, stru
 // is written directly instead of the current mul_mat output tensor. Cooperative (all threads call).
 void ggml_cpu_exact_blas_mul_mat_epi(const struct ggml_compute_params * params, struct ggml_tensor * dst, struct ggml_tensor * epi);
 
+// Same as above with an additional elementwise MUL consumer of `epi` fused into the epilogue.
+void ggml_cpu_exact_blas_mul_mat_epi2(const struct ggml_compute_params * params, struct ggml_tensor * dst, struct ggml_tensor * epi, struct ggml_tensor * epi2);
+
+// Runs up to 3 independent plain mul_mat nodes that share the same src1 activation tensor in one
+// cooperative call: one setup barrier, one graph barrier, and their task tails overlap. Falls back
+// to the normal per-node path on the first (warmup) call when weights are not packed yet.
+int ggml_cpu_exact_blas_mul_mat_multi(const struct ggml_compute_params * params, struct ggml_tensor ** dsts,
+                                     struct ggml_tensor ** epis, unsigned wait_mask, int n);
+
 // Advances the per-graph epoch used to invalidate cached packed activations.
 void ggml_cpu_exact_blas_epoch_advance(void);
 

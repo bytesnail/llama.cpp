@@ -3510,6 +3510,61 @@ static int ggml_cpu_try_fuse_ops(
         struct ggml_tensor * epi = cgraph->nodes[node_n + 1];
         const bool is_glu = epi->op == GGML_OP_GLU;
         const bool is_add = epi->op == GGML_OP_ADD;
+        const bool is_gelu = epi->op == GGML_OP_UNARY &&
+            ggml_get_unary_op(epi) == GGML_UNARY_OP_GELU;
+        if (epi->op == GGML_OP_SCALE) {
+            const int sub_idxs_s[2] = { node_n, node_n + 1 };
+            const enum ggml_op sub_ops_s[2] = { GGML_OP_MUL_MAT, GGML_OP_SCALE };
+            const int sub_outs_s[1] = { node_n + 1 };
+            if (epi->type == GGML_TYPE_F32 && ggml_is_contiguous(epi) && ggml_is_contiguous(node) &&
+                    epi->src[0] == node && epi->ne[2] == 1 && epi->ne[3] == 1 &&
+                    ggml_are_same_shape(epi, node) &&
+                    ggml_can_fuse_subgraph_ext(cgraph, sub_idxs_s, 2, sub_ops_s, sub_outs_s, 1)) {
+                ggml_cpu_exact_blas_mul_mat_epi(params, node, epi);
+                return 1;
+            }
+        }
+        if (is_gelu) {
+            const int sub_idxs[2] = { node_n, node_n + 1 };
+            const enum ggml_op sub_ops[2] = { GGML_OP_MUL_MAT, GGML_OP_UNARY };
+            const int sub_outs[1] = { node_n + 1 };
+            const bool gelu_ok = epi->type == GGML_TYPE_F32 && ggml_is_contiguous(epi) && ggml_is_contiguous(node) &&
+                    epi->src[0] == node && epi->src[1] == NULL &&
+                    epi->ne[2] == 1 && epi->ne[3] == 1 &&
+                    ggml_are_same_shape(epi, node);
+            if (gelu_ok) {
+                int mul_idx = -1;
+                for (int k = node_n + 2; k < cgraph->n_nodes && k <= node_n + 5; ++k) {
+                    const struct ggml_tensor * cand = cgraph->nodes[k];
+                    if (ggml_op_is_empty(cand->op) || (cand->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+                    if (cand->op == GGML_OP_MUL) mul_idx = k;
+                    break;
+                }
+                if (mul_idx >= 0) {
+                    const struct ggml_tensor * mul_node = cgraph->nodes[mul_idx];
+                    const struct ggml_tensor * s0 = mul_node->src[0];
+                    const struct ggml_tensor * s1 = mul_node->src[1];
+                    const struct ggml_tensor * other = (s0 == epi) ? s1 : s0;
+                    const int sub_idxs3[3] = { node_n, node_n + 1, mul_idx };
+                    const enum ggml_op sub_ops3[3] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL };
+                    const int sub_outs3[1] = { mul_idx };
+                    if ((s0 == epi || s1 == epi) && s0 != s1 && other != NULL &&
+                            other->type == GGML_TYPE_F32 && ggml_is_contiguous(other) &&
+                            other->ne[2] == 1 && other->ne[3] == 1 &&
+                            ggml_are_same_shape(other, epi) &&
+                            mul_node->type == GGML_TYPE_F32 && ggml_is_contiguous(mul_node) &&
+                            ggml_are_same_shape(mul_node, epi) &&
+                            ggml_can_fuse_subgraph_ext(cgraph, sub_idxs3, 3, sub_ops3, sub_outs3, 1)) {
+                        ggml_cpu_exact_blas_mul_mat_epi2(params, node, epi, (struct ggml_tensor *) mul_node);
+                        return mul_idx - node_n;
+                    }
+                }
+                if (ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 2, sub_ops, sub_outs, 1)) {
+                    ggml_cpu_exact_blas_mul_mat_epi(params, node, epi);
+                    return 1;
+                }
+            }
+        }
         if (is_glu || is_add) {
             // The fused kernel writes only the epilogue output, so the mul_mat output must not be
             // read anywhere else: the subgraph check covers its use count and OUTPUT flag, and the
@@ -3531,6 +3586,39 @@ static int ggml_cpu_try_fuse_ops(
                     ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 2, sub_ops, sub_outs, 1)) {
                 ggml_cpu_exact_blas_mul_mat_epi(params, node, epi);
                 return 1;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_MUL && node_n + 2 < cgraph->n_nodes) {
+        // MUL(scalar) + RMS_NORM + MUL(weight) fusion
+        const int sub_idxs[3] = { node_n, node_n + 1, node_n + 2 };
+        const enum ggml_op sub_ops[3] = { GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        const int sub_outs[2] = { node_n, node_n + 2 };
+        if (ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 3, sub_ops, sub_outs, 2)) {
+            struct ggml_tensor * norm_node = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * mul_node  = cgraph->nodes[node_n + 2];
+            const struct ggml_tensor * s0 = node->src[0];
+            const struct ggml_tensor * s1 = node->src[1];
+            const struct ggml_tensor * scale = (s0 && ggml_nelements(s0) == 1) ? s0 : ((s1 && ggml_nelements(s1) == 1) ? s1 : NULL);
+            const struct ggml_tensor * x = (scale == s0) ? s1 : s0;
+            const struct ggml_tensor * mul_w = (mul_node->src[0] == norm_node) ? mul_node->src[1] : mul_node->src[0];
+            if (scale != NULL && x != NULL && s0 != s1 &&
+                norm_node->op == GGML_OP_RMS_NORM && norm_node->src[0] == node &&
+                (mul_node->src[0] == norm_node || mul_node->src[1] == norm_node) &&
+                mul_node->src[0] != mul_node->src[1] &&
+                x->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                norm_node->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 &&
+                scale->type == GGML_TYPE_F32 && mul_w != NULL && mul_w->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(x) && ggml_is_contiguous(node) &&
+                ggml_is_contiguous(norm_node) && ggml_is_contiguous(mul_node) &&
+                scale->nb[0] == sizeof(float) &&
+                x->nb[0] == sizeof(float) && mul_w->nb[0] == sizeof(float) &&
+                mul_w->ne[0] == node->ne[0] &&
+                ggml_are_same_shape(x, node) && ggml_are_same_shape(node, norm_node) &&
+                ggml_are_same_shape(node, mul_node)) {
+                ggml_compute_forward_mul_rms_norm_mul_fused(params, node, norm_node, mul_node);
+                return 2;
             }
         }
     }
@@ -3600,6 +3688,65 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_RMS_NORM && node_n + 3 < cgraph->n_nodes) {
+        // RMS_NORM + MUL + CONT(transpose dims 1 and 2) fusion (Gemma embedding2 per-layer input norm)
+        struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
+        int cont_idx = -1;
+        if (mul_node->op == GGML_OP_MUL) {
+            for (int ci = node_n + 2; ci < cgraph->n_nodes && ci <= node_n + 6; ++ci) {
+                const struct ggml_tensor * cn = cgraph->nodes[ci];
+                if (ggml_op_is_empty(cn->op) || (cn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+                if (cn->op == GGML_OP_CONT) cont_idx = ci;
+                break;
+            }
+        }
+        if (cont_idx > node_n) {
+            struct ggml_tensor * cont_node = cgraph->nodes[cont_idx];
+            const struct ggml_tensor * pv = cont_node->src[0];
+            const struct ggml_tensor * mul_w = (mul_node->src[0] == node) ? mul_node->src[1] : mul_node->src[0];
+            const bool perm_ok = pv != NULL && pv->op == GGML_OP_PERMUTE && pv->src[0] == mul_node &&
+                node->ne[3] == 1 && mul_node->ne[3] == 1 && cont_node->ne[3] == 1 &&
+                cont_node->ne[0] == node->ne[0] && cont_node->ne[1] == node->ne[2] && cont_node->ne[2] == node->ne[1] &&
+                pv->ne[0] == node->ne[0] && pv->ne[1] == node->ne[2] && pv->ne[2] == node->ne[1] &&
+                pv->nb[0] == mul_node->nb[0] && pv->nb[1] == mul_node->nb[2] && pv->nb[2] == mul_node->nb[1] &&
+                pv->nb[3] == mul_node->nb[3];
+            const bool arith_ok = (mul_node->src[0] == node || mul_node->src[1] == node) &&
+                mul_node->src[0] != mul_node->src[1] &&
+                mul_node->src[0] != NULL && mul_node->src[1] != NULL &&
+                node->src[0] != NULL && node->src[0]->type == GGML_TYPE_F32 &&
+                node->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 && cont_node->type == GGML_TYPE_F32 &&
+                mul_w != NULL && mul_w->type == GGML_TYPE_F32 && mul_w->nb[0] == sizeof(float) &&
+                mul_w->ne[0] == node->ne[0] && node->src[0]->nb[0] == sizeof(float) &&
+                ggml_are_same_shape(node, mul_node) &&
+                ggml_is_contiguous(cont_node) &&
+                ggml_is_contiguous_rows(node->src[0]) && ggml_is_contiguous_rows(mul_node);
+            // verify no intermediate compute and that the norm/mul results have no other users
+            bool no_other = perm_ok && arith_ok && (mul_node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+            if (no_other) {
+                for (int ci = node_n + 2; ci < cont_idx; ++ci) {
+                    const struct ggml_tensor * cn = cgraph->nodes[ci];
+                    if (!ggml_op_is_empty(cn->op) && (cn->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) { no_other = false; break; }
+                }
+            }
+            if (no_other) {
+                int uses_norm = 0, uses_mul = 0;
+                for (int ci = 0; ci < cgraph->n_nodes; ++ci) {
+                    const struct ggml_tensor * cn = cgraph->nodes[ci];
+                    for (int si = 0; si < GGML_MAX_SRC; ++si) {
+                        if (cn->src[si] == node) uses_norm++;
+                        if (cn->src[si] == mul_node) uses_mul++;
+                    }
+                }
+                // norm is consumed by mul_node; mul_node is consumed by the permute view node
+                if (uses_norm != 1 || uses_mul < 1) no_other = false;
+            }
+            if (no_other) {
+                ggml_compute_forward_rms_norm_mul_permute12_fused(params, node, mul_node, cont_node);
+                return cont_idx - node_n;
+            }
+        }
+    }
+
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
@@ -3622,6 +3769,104 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     return 0;
+}
+
+
+// Multi-GEMM fusion: up to three plain mul_mat nodes that share one activation tensor can run
+// back-to-back in one cooperative exact-blas call (one setup barrier, one graph barrier, tails
+// overlapped). The later nodes are recorded as skipped when the graph loop reaches them. Their
+// outputs must not overlap any tensor used between the leader and their original position, since
+// the graph allocator may reuse buffers by lifetime.
+static __thread int g_eb_skip_nodes[128];
+static __thread int g_eb_skip_count = 0;
+
+static bool ggml_eb_skip_contains(int idx) {
+    for (int i = 0; i < g_eb_skip_count; ++i) {
+        if (g_eb_skip_nodes[i] == idx) return true;
+    }
+    return false;
+}
+
+static void ggml_eb_skip_add(int idx) {
+    if (g_eb_skip_count < 128) g_eb_skip_nodes[g_eb_skip_count++] = idx;
+}
+
+static bool ggml_eb_tensor_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) return false;
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
+static bool ggml_eb_mul_mat_plain(const struct ggml_cgraph * cgraph, int idx) {
+    const struct ggml_tensor * node = cgraph->nodes[idx];
+    if (node->op != GGML_OP_MUL_MAT) return false;
+    if (!ggml_cpu_exact_blas_eligible(node)) return false;
+    if (node->ne[2] != 1 || node->ne[3] != 1 || node->src[0]->ne[2] != 1 || node->src[0]->ne[3] != 1 ||
+        node->src[1]->ne[2] != 1 || node->src[1]->ne[3] != 1) return false;
+    if (node->src[0]->src[0] != NULL) return false;
+    if (idx + 1 < cgraph->n_nodes) {
+        const struct ggml_tensor * epi = cgraph->nodes[idx + 1];
+        if (!ggml_op_is_empty(epi->op) && (epi->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+            if (epi->op == GGML_OP_GLU || epi->op == GGML_OP_ADD) {
+                if (epi->src[0] == node || epi->src[1] == node) return false;
+            }
+            if (epi->op == GGML_OP_SCALE && epi->src[0] == node) return false;
+            if (epi->op == GGML_OP_UNARY && ggml_get_unary_op(epi) == GGML_UNARY_OP_GELU &&
+                epi->src[0] == node) return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_eb_tensor_overlaps_any_node(const struct ggml_tensor * t, const struct ggml_cgraph * cgraph, int n0, int n1) {
+    for (int i = n0; i <= n1; ++i) {
+        const struct ggml_tensor * n = cgraph->nodes[i];
+        if (ggml_eb_tensor_overlap(t, n)) return true;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (ggml_eb_tensor_overlap(t, n->src[s])) return true;
+        }
+    }
+    return false;
+}
+
+// A MUL_MAT node followed by a GLU epilogue that consumes two matmul outputs
+// (gate and up sharing one activation) can be grouped with the other producer
+// as long as the second matmul waits for the first.
+static bool ggml_eb_glu_candidate(
+        const struct ggml_cgraph * cgraph, int idx,
+        const struct ggml_tensor * other_expected,
+        struct ggml_tensor ** epi_out) {
+    if (idx + 1 >= cgraph->n_nodes) return false;
+    const struct ggml_tensor * node = cgraph->nodes[idx];
+    if (node->op != GGML_OP_MUL_MAT || !ggml_cpu_exact_blas_eligible(node)) return false;
+    if (node->ne[2] != 1 || node->ne[3] != 1 || node->src[0]->ne[2] != 1 || node->src[0]->ne[3] != 1 ||
+        node->src[1]->ne[2] != 1 || node->src[1]->ne[3] != 1) return false;
+    if (node->src[0]->src[0] != NULL) return false;
+    const struct ggml_tensor * epi = cgraph->nodes[idx + 1];
+    if (epi->op != GGML_OP_GLU) return false;
+    const struct ggml_tensor * s0 = epi->src[0];
+    const struct ggml_tensor * s1 = epi->src[1];
+    if (s0 == NULL || s1 == NULL || s0 == s1) return false;
+    if (s0 != node && s1 != node) return false;
+    const struct ggml_tensor * other = (s0 == node) ? s1 : s0;
+    if (other != other_expected) return false;
+    const enum ggml_glu_op gop = ggml_get_glu_op(epi);
+    if (epi->type != GGML_TYPE_F32 || !ggml_is_contiguous(epi) || !ggml_is_contiguous(node) ||
+        epi->ne[2] != 1 || epi->ne[3] != 1 ||
+        ggml_get_op_params_i32(epi, 1) != 0 ||
+        other->type != GGML_TYPE_F32 || !ggml_is_contiguous(other) ||
+        other->ne[2] != 1 || other->ne[3] != 1 ||
+        !ggml_are_same_shape(other, node) || !ggml_are_same_shape(epi, node) ||
+        (gop != GGML_GLU_OP_SWIGLU && gop != GGML_GLU_OP_GEGLU)) return false;
+    const int sub_idxs[2] = { idx, idx + 1 };
+    const enum ggml_op sub_ops[2] = { GGML_OP_MUL_MAT, GGML_OP_GLU };
+    const int sub_outs[1] = { idx + 1 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 2, sub_ops, sub_outs, 1)) return false;
+    *epi_out = (struct ggml_tensor *) epi;
+    return true;
 }
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
@@ -3654,6 +3899,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #else
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
+    g_eb_skip_count = 0;
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -3666,19 +3912,85 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+        if (g_eb_skip_count > 0 && ggml_eb_skip_contains(node_n)) {
+            continue;
+        }
 
         if (state->ith == 0 && cplan->exact_blas && node->op != GGML_OP_MUL_MAT) {
             // any other op may write the memory that a later mul_mat reads: the packed activation cache only survives consecutive mul_mat nodes
             ggml_cpu_exact_blas_invalidate_activation_cache();
         }
 
+        bool eb_multi_done = false;
+        if (cplan->exact_blas && params.exact_blas && cplan->use_ref == 0 &&
+            node->op == GGML_OP_MUL_MAT &&
+            cplan->work_size >= ggml_cpu_exact_blas_workspace_size(node) &&
+            ggml_eb_mul_mat_plain(cgraph, node_n) && g_eb_skip_count <= 124 &&
+            node->src[1]->ne[1] <= 256) {
+            struct ggml_tensor * mdsts[3] = { node, NULL, NULL };
+            struct ggml_tensor * mepis[3] = { NULL, NULL, NULL };
+            int midx[3] = { node_n, -1, -1 };
+            int mepi_idx[3] = { -1, -1, -1 };
+            unsigned wait_mask = 0;
+            int mcount = 1;
+            const int scan_end = node_n + 32 < cgraph->n_nodes ? node_n + 32 : cgraph->n_nodes;
+            for (int ci = node_n + 1; ci < scan_end && mcount < 3; ++ci) {
+                struct ggml_tensor * cand = cgraph->nodes[ci];
+                if (ggml_op_is_empty(cand->op) || (cand->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+                if (cand->src[1] != node->src[1]) continue;
+                if (ggml_eb_skip_contains(ci)) continue;
+                bool is_plain = ggml_eb_mul_mat_plain(cgraph, ci);
+                struct ggml_tensor * cepi = NULL;
+                bool is_glu = false;
+                if (!is_plain) {
+                    for (int q = 0; q < mcount && !is_glu; ++q) {
+                        if (ggml_eb_glu_candidate(cgraph, ci, mdsts[q], &cepi)) is_glu = true;
+                    }
+                    if (!is_glu) continue;
+                }
+                if (cand->ne[0] == node->ne[0] && cand->src[0] == node->src[0]) continue;
+                if (cand->src[0]->type != node->src[0]->type && node->src[0]->type != GGML_TYPE_F32) continue;
+                if (ggml_eb_tensor_overlap(cand, node->src[1]) ||
+                    ggml_eb_tensor_overlap(cand, node) ||
+                    ggml_eb_tensor_overlaps_any_node(cand, cgraph, node_n + 1, ci - 1)) continue;
+                if (is_glu) {
+                    if (ggml_eb_tensor_overlap(cepi, node->src[1]) ||
+                        ggml_eb_tensor_overlap(cepi, node) ||
+                        ggml_eb_tensor_overlaps_any_node(cepi, cgraph, node_n + 1, ci - 1)) continue;
+                }
+                bool ok = true;
+                for (int q = 1; q < mcount; ++q) {
+                    if (ggml_eb_tensor_overlap(cand, mdsts[q]) || ggml_eb_tensor_overlap(cand, cgraph->nodes[midx[q]]->src[1])) { ok = false; break; }
+                    if (is_glu && (ggml_eb_tensor_overlap(cepi, mdsts[q]) || ggml_eb_tensor_overlap(cepi, cgraph->nodes[midx[q]]->src[1]))) { ok = false; break; }
+                }
+                if (!ok) continue;
+                mdsts[mcount] = cand;
+                mepis[mcount] = cepi;
+                midx[mcount] = ci;
+                mepi_idx[mcount] = is_glu ? ci + 1 : -1;
+                if (is_glu) wait_mask |= (1u << mcount);
+                mcount++;
+                if (is_glu) ci++;
+            }
+            if (mcount >= 2) {
+                ggml_cpu_exact_blas_mul_mat_multi(&params, mdsts, mepis, wait_mask, mcount);
+                for (int q = 1; q < mcount; ++q) {
+                    ggml_eb_skip_add(midx[q]);
+                    if (mepi_idx[q] >= 0) ggml_eb_skip_add(mepi_idx[q]);
+                }
+                eb_multi_done = true;
+            }
+        }
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
-        if (n_fused > 0) {
-            node_n += n_fused;
-        } else {
-            ggml_compute_forward(&params, node);
+        if (!eb_multi_done) {
+            const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+            if (n_fused > 0) {
+                node_n += n_fused;
+            } else {
+                ggml_compute_forward(&params, node);
+            }
         }
 
         if (state->ith == 0 && cplan->abort_callback &&

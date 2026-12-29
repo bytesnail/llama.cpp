@@ -29,6 +29,7 @@
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
+#include <memory>
 #include <mutex>
 #include <vector>
 #if defined(__linux__)
@@ -42,6 +43,11 @@
 #endif
 
 extern "C" void ggml_cpu_glu_row_f32(int glu_op, int swapped, int n, float * y, const float * x, const float * g);
+extern "C" void ggml_cpu_gelu_row_f32(int n, float * y, const float * x);
+extern "C" void ggml_cpu_glu_rows_f32(int glu_op, int swapped, int nrows, int width, float * out, long out_stride,
+        const float * up, long up_stride, const float * gate, long gate_stride, int xcur);
+extern "C" void ggml_cpu_gelu_rows_f32(int nrows, int width, float * out, long out_stride,
+        const float * up, long up_stride, const float * gate, long gate_stride);
 
 // The replica drives OpenBLAS through its POSIX interface; platforms without it (or builds that define
 // GGML_CPU_EXACT_BLAS_DISABLE) only get the disabled stubs at the end of this file.
@@ -84,6 +90,11 @@ constexpr int  CBLAS_NO_TRANS = 111;
 constexpr int  CBLAS_TRANS = 112;
 constexpr int  MAX_CHUNKS = 64;
 constexpr int  MAX_PART_THREADS = 64;
+// Padding between 8-column weight blocks of a K chunk. Chunks whose packed block
+// stride is a multiple of 4 KiB alias in L1 sets for the two weight streams.
+constexpr long GEMM_WPAD = 16;
+static inline long eb_chunk_pad(long kc) { return ((kc & 127) == 0) ? GEMM_WPAD : 0; }
+static inline long eb_wstride(long kc) { return kc * 8 + eb_chunk_pad(kc); }
 // Keep one group of packed activation chunks around 32 MiB so it stays close
 // to the shared L3 while the output tile is accumulated across chunks.
 constexpr size_t B_PACK_BUDGET = (size_t) 32 * 1024 * 1024;
@@ -224,6 +235,7 @@ inline bool is_weight_leaf(const ggml_tensor * t) {
 }
 
 thread_local std::vector<float> t_tmp_weight;
+thread_local std::vector<float> t_temp_packed;
 
 inline float * alloc_f32(size_t n) {
     return (float *) aligned_alloc(64, ((n * sizeof(float) + 63) / 64) * 64);
@@ -265,16 +277,28 @@ float * alloc_f32_node(size_t n, int node, size_t * mapped) {
     const size_t bytes = ((n * sizeof(float) + 63) / 64) * 64;
     long ps = sysconf(_SC_PAGESIZE);
     const size_t page = (ps > 0) ? (size_t) ps : 4096;
+    const size_t huge = (size_t) 2 * 1024 * 1024;
     const size_t map_size = ((bytes + page - 1) / page) * page;
-    void * p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const size_t raw_len = ((map_size + huge - 1) / huge) * huge + huge;
+    void * p = mmap(nullptr, raw_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return nullptr;
+    uintptr_t base = ((uintptr_t) p + huge - 1) & ~(uintptr_t) (huge - 1);
+    if (base != (uintptr_t) p) munmap(p, base - (uintptr_t) p);
+    const size_t body = ((map_size + huge - 1) / huge) * huge;
+    if (base + body < (uintptr_t) p + raw_len) {
+        munmap((void *) (base + body), (uintptr_t) p + raw_len - (base + body));
+    }
+    void * aligned = (void *) base;
+#if defined(MADV_HUGEPAGE)
+    madvise(aligned, body, MADV_HUGEPAGE);
+#endif
     unsigned long mask = 1UL << (unsigned) node;
-    if (syscall(SYS_mbind, p, map_size, EB_MPOL_BIND, &mask, 64, 0) != 0) {
-        munmap(p, map_size);
+    if (syscall(SYS_mbind, aligned, body, EB_MPOL_BIND, &mask, 64, 0) != 0) {
+        munmap(aligned, body);
         return nullptr;
     }
-    *mapped = map_size;
-    return (float *) p;
+    *mapped = body;
+    return (float *) aligned;
 }
 #else
 bool numa_copies_enabled() { return false; }
@@ -410,6 +434,9 @@ struct ws_header {
     int                token_m;
     int                team_hint;
     int                panel_ok;
+    int                panel_rparts;
+    int                grp_ctr[2];
+    int                grp_next[1024];
     int                panel_nsegs[128];
     eb_seg_t           panel_segs[128][8];
     int                tasks_s0;
@@ -424,9 +451,26 @@ struct ws_header {
     const struct ggml_tensor * glu_tensor;
     int                add_req;
     int                add_active;
+    int                add_direct;
+    long               add_delta;
     float *            add_out;
     const float *      add_other;
     const struct ggml_tensor * add_tensor;
+    int                gelu_req;
+    int                gelu_active;
+    float *            gelu_out;
+    const float *      gelu_gate;
+    const struct ggml_tensor * gelu_tensor;
+    const struct ggml_tensor * gelu_mul_tensor;
+    int                multi_ok;
+    int                temp_nonleaf;
+    int                scale_req;
+    int                scale_active;
+    float              scale_factor;
+    float *            scale_out;
+    const struct ggml_tensor * scale_tensor;
+    int                pair_enabled;
+    struct pair_plan_t * pair_cur;
 };
 #ifdef GGML_EXACT_BLAS_CUSTOM_SGEMM
 static void eb_fill_uniform(ws_header * h);
@@ -469,6 +513,16 @@ inline void * align64(void * p) {
     uintptr_t v = (uintptr_t) p;
     v = (v + 63) & ~(uintptr_t) 63;
     return (void *) v;
+}
+inline ws_header * eb_header_at(void * wdata, int idx) {
+    uint8_t * p = (uint8_t *) align64(wdata);
+    for (int i = 0; i < idx; ++i) {
+        p = (uint8_t *) align64(p + sizeof(ws_header));
+    }
+    return (ws_header *) p;
+}
+inline float * eb_bbuf_after_headers(void * wdata) {
+    return (float *) align64((uint8_t *) eb_header_at(wdata, 3));
 }
 
 int partition_m(int total, int parts, int * bounds) {
@@ -518,10 +572,20 @@ int fill_chunks(int K, long * chunk_l, long * chunk_pl) {
     return n;
 }
 
+struct pair_plan_t {
+    std::vector<eb_task_t> tasks;
+    int tasks_s0 = 0;
+    int rparts = 0;
+    int M = 0, N = 0, K = 0, logical = 0, team = 0;
+};
+
+static std::mutex g_pair_plan_mutex;
+static std::vector<std::unique_ptr<pair_plan_t>> g_pair_plans;
+
 struct plan_cache_entry {
     int M, N, K, nt, team;
     int pm, npieces, nablocks, nchunks;
-    int custom_ok, uniform_ok, uniform_ntasks, token_m, team_hint, panel_ok, tasks_s0;
+    int custom_ok, uniform_ok, uniform_ntasks, token_m, team_hint, panel_ok, panel_rparts, tasks_s0;
     long chunk_l[MAX_CHUNKS];
     long chunk_pl[MAX_CHUNKS];
     int cb[130];
@@ -549,6 +613,7 @@ bool plan_cache_get(int M, int N, int K, int nt, int team, ws_header * h) {
             h->token_m = e.token_m;
             h->team_hint = e.team_hint;
             h->panel_ok = e.panel_ok;
+            h->panel_rparts = e.panel_rparts;
             h->tasks_s0 = e.tasks_s0;
             memcpy(h->chunk_l, e.chunk_l, sizeof(long) * (size_t) e.nchunks);
             memcpy(h->chunk_pl, e.chunk_pl, sizeof(long) * (size_t) e.nchunks);
@@ -590,7 +655,7 @@ void plan_cache_put(int M, int N, int K, int nt, int team, const ws_header * h) 
     e.M = M; e.N = N; e.K = K; e.nt = nt; e.team = team;
     e.pm = h->pm; e.npieces = h->npieces; e.nablocks = h->nablocks; e.nchunks = h->nchunks;
     e.custom_ok = h->custom_ok; e.uniform_ok = h->uniform_ok; e.uniform_ntasks = h->uniform_ntasks;
-    e.token_m = h->token_m; e.team_hint = h->team_hint; e.panel_ok = h->panel_ok; e.tasks_s0 = h->tasks_s0;
+    e.token_m = h->token_m; e.team_hint = h->team_hint; e.panel_ok = h->panel_ok; e.panel_rparts = h->panel_rparts; e.tasks_s0 = h->tasks_s0;
     memcpy(e.chunk_l, h->chunk_l, sizeof(long) * (size_t) h->nchunks);
     memcpy(e.chunk_pl, h->chunk_pl, sizeof(long) * (size_t) h->nchunks);
     memcpy(e.cb, h->cb, sizeof(int) * (size_t) (h->pm + 1));
@@ -617,7 +682,10 @@ void plan_cache_put(int M, int N, int K, int nt, int team, const ws_header * h) 
 bool prepare_driver(ws_header * h, int M, int N, int nt_part, int team_hint) {
     const long fm = N, fn = M;
     h->token_m = M;
-    h->team_hint = team_hint;
+    // The panel/task layout depends on the logical partition thread count (nt_part), not on the
+    // wider physical team executing the graph; the plan cache still keys on both logical and team.
+    h->team_hint = nt_part;
+    GGML_UNUSED(team_hint);
     h->panel_ok = 0;
     int nthreads_m;
     if (fm < 2 * SWITCH_RATIO) nthreads_m = 1;
@@ -848,6 +916,13 @@ void run_driver_legacy(ws_header * h, const ggml_compute_params * params, int M,
 
 #ifdef GGML_EXACT_BLAS_CUSTOM_SGEMM
 
+// Direct final-chunk ADD epilogue: F points into the ADD output tensor and the other ADD input is at a constant
+// byte offset from the same element in the contiguous output tensor.
+#define EB_TLS __attribute__((tls_model("initial-exec")))
+static thread_local EB_TLS int  t_epi_add = 0;
+static thread_local EB_TLS long t_epi_delta = 0;
+static thread_local EB_TLS float t_epi_mul = 1.0f;
+
 static inline void eb_copy_f32(float * dst, const float * src, size_t n) {
 #if defined(__AVX2__)
     size_t i = 0;
@@ -894,7 +969,7 @@ static inline __attribute__((always_inline)) __m256 eb_load_w(const float * p) {
 }
 
 template <int RM, int FN, typename WT>
-static inline __attribute__((always_inline)) void eb_fast_s_tile(const WT * const * wp, const float * A, long lda, int k, float * C, long ldc, bool accum) {
+static inline __attribute__((always_inline)) void eb_fast_s_tile(const WT * const * wp, const float * A, long lda, int k, float * C, long ldc, bool accum, float * F, long ldF) {
     __m256 acc[RM][FN];
     const float * ap[RM];
     #pragma GCC unroll 16
@@ -915,32 +990,48 @@ static inline __attribute__((always_inline)) void eb_fast_s_tile(const WT * cons
             for (int f = 0; f < FN; ++f) acc[r][f] = _mm256_fmadd_ps(wv[f], b, acc[r][f]);
         }
     }
+    const bool add_epi = t_epi_add != 0 && F != nullptr;
+    const long epi_delta = t_epi_delta;
+    const bool mul_epi = t_epi_mul != 1.0f && F != nullptr;
+    const __m256 vmul = _mm256_set1_ps(t_epi_mul);
     if (accum) {
         #pragma GCC unroll 16
         for (int r = 0; r < RM; ++r) {
             float * cp = C + (size_t) r * (size_t) ldc;
+            float * dp = F ? F + (size_t) r * (size_t) ldF : cp;
             #pragma GCC unroll 8
             for (int f = 0; f < FN; ++f) {
                 __m256 c = _mm256_loadu_ps(cp + f * 8);
                 c = _mm256_add_ps(c, acc[r][f]);
-                _mm256_storeu_ps(cp + f * 8, c);
+                if (add_epi) {
+                    const float * o = (const float *) ((const char *) (dp + f * 8) + epi_delta);
+                    c = _mm256_add_ps(c, _mm256_loadu_ps(o));
+                }
+                if (mul_epi) c = _mm256_mul_ps(c, vmul);
+                _mm256_storeu_ps(dp + f * 8, c);
             }
         }
     } else {
         const __m256 zero = _mm256_setzero_ps();
         #pragma GCC unroll 16
         for (int r = 0; r < RM; ++r) {
-            float * cp = C + (size_t) r * (size_t) ldc;
+            float * dp = F ? F + (size_t) r * (size_t) ldF : C + (size_t) r * (size_t) ldc;
             #pragma GCC unroll 8
             for (int f = 0; f < FN; ++f) {
-                _mm256_storeu_ps(cp + f * 8, _mm256_add_ps(zero, acc[r][f]));
+                __m256 c = _mm256_add_ps(zero, acc[r][f]);
+                if (add_epi) {
+                    const float * o = (const float *) ((const char *) (dp + f * 8) + epi_delta);
+                    c = _mm256_add_ps(c, _mm256_loadu_ps(o));
+                }
+                if (mul_epi) c = _mm256_mul_ps(c, vmul);
+                _mm256_storeu_ps(dp + f * 8, c);
             }
         }
     }
 }
 
 template <int RM, int FN, typename WT>
-static inline __attribute__((always_inline)) void eb_fast_t_tile(const WT * const * wp, const float * A, long lda, int k, float * C, long ldc, bool accum) {
+static inline __attribute__((always_inline)) void eb_fast_t_tile(const WT * const * wp, const float * A, long lda, int k, float * C, long ldc, bool accum, float * F, long ldF) {
     __m256 e[RM][FN], o[RM][FN];
     const float * ap[RM];
     #pragma GCC unroll 16
@@ -987,28 +1078,146 @@ static inline __attribute__((always_inline)) void eb_fast_t_tile(const WT * cons
             for (int f = 0; f < FN; ++f) e[r][f] = _mm256_fmadd_ps(wv[f], b, e[r][f]);
         }
     }
+    const bool add_epi = t_epi_add != 0 && F != nullptr;
+    const long epi_delta = t_epi_delta;
+    const bool mul_epi = t_epi_mul != 1.0f && F != nullptr;
+    const __m256 vmul = _mm256_set1_ps(t_epi_mul);
     if (accum) {
         #pragma GCC unroll 16
         for (int r = 0; r < RM; ++r) {
             float * cp = C + (size_t) r * (size_t) ldc;
+            float * dp = F ? F + (size_t) r * (size_t) ldF : cp;
             #pragma GCC unroll 8
             for (int f = 0; f < FN; ++f) {
                 __m256 res = _mm256_add_ps(e[r][f], o[r][f]);
                 __m256 c = _mm256_loadu_ps(cp + f * 8);
                 c = _mm256_add_ps(c, res);
-                _mm256_storeu_ps(cp + f * 8, c);
+                if (add_epi) {
+                    const float * oth = (const float *) ((const char *) (dp + f * 8) + epi_delta);
+                    c = _mm256_add_ps(c, _mm256_loadu_ps(oth));
+                }
+                if (mul_epi) c = _mm256_mul_ps(c, vmul);
+                _mm256_storeu_ps(dp + f * 8, c);
             }
         }
     } else {
         const __m256 zero = _mm256_setzero_ps();
         #pragma GCC unroll 16
         for (int r = 0; r < RM; ++r) {
-            float * cp = C + (size_t) r * (size_t) ldc;
+            float * dp = F ? F + (size_t) r * (size_t) ldF : C + (size_t) r * (size_t) ldc;
             #pragma GCC unroll 8
             for (int f = 0; f < FN; ++f) {
                 __m256 res = _mm256_add_ps(e[r][f], o[r][f]);
-                _mm256_storeu_ps(cp + f * 8, _mm256_add_ps(zero, res));
+                __m256 c = _mm256_add_ps(zero, res);
+                if (add_epi) {
+                    const float * oth = (const float *) ((const char *) (dp + f * 8) + epi_delta);
+                    c = _mm256_add_ps(c, _mm256_loadu_ps(oth));
+                }
+                if (mul_epi) c = _mm256_mul_ps(c, vmul);
+                _mm256_storeu_ps(dp + f * 8, c);
             }
+        }
+    }
+}
+
+template <int RM, typename WT>
+static inline __attribute__((always_inline)) void eb_fast_t_tile2(const WT * w0, const WT * w1, const float * A, long lda, int k,
+        float * C0, float * C1, long ldc, bool accum, float * F0, float * F1, long ldF) {
+    __m256 e[RM][2], o[RM][2];
+    const float * ap[RM];
+    #pragma GCC unroll 16
+    for (int r = 0; r < RM; ++r) {
+        ap[r] = A + (size_t) r * (size_t) lda;
+        e[r][0] = _mm256_setzero_ps(); e[r][1] = _mm256_setzero_ps();
+        o[r][0] = _mm256_setzero_ps(); o[r][1] = _mm256_setzero_ps();
+    }
+    const int B = k & ~7;
+    int kk = 0;
+    #pragma GCC unroll 4
+    for (; kk < B; kk += 2) {
+        {
+            const __m256 wv0 = _mm256_loadu_ps(w0 + (size_t) kk * 8);
+            const __m256 wv1 = _mm256_loadu_ps(w1 + (size_t) kk * 8);
+            #pragma GCC unroll 16
+            for (int r = 0; r < RM; ++r) {
+                const __m256 b = _mm256_broadcast_ss(ap[r] + kk);
+                e[r][0] = _mm256_fmadd_ps(wv0, b, e[r][0]);
+                e[r][1] = _mm256_fmadd_ps(wv1, b, e[r][1]);
+            }
+        }
+        {
+            const __m256 wv0 = _mm256_loadu_ps(w0 + (size_t) (kk + 1) * 8);
+            const __m256 wv1 = _mm256_loadu_ps(w1 + (size_t) (kk + 1) * 8);
+            #pragma GCC unroll 16
+            for (int r = 0; r < RM; ++r) {
+                const __m256 b = _mm256_broadcast_ss(ap[r] + kk + 1);
+                o[r][0] = _mm256_fmadd_ps(wv0, b, o[r][0]);
+                o[r][1] = _mm256_fmadd_ps(wv1, b, o[r][1]);
+            }
+        }
+    }
+    for (; kk < k; ++kk) {
+        const __m256 wv0 = _mm256_loadu_ps(w0 + (size_t) kk * 8);
+        const __m256 wv1 = _mm256_loadu_ps(w1 + (size_t) kk * 8);
+        #pragma GCC unroll 16
+        for (int r = 0; r < RM; ++r) {
+            const __m256 b = _mm256_broadcast_ss(ap[r] + kk);
+            e[r][0] = _mm256_fmadd_ps(wv0, b, e[r][0]);
+            e[r][1] = _mm256_fmadd_ps(wv1, b, e[r][1]);
+        }
+    }
+    const bool add_epi = t_epi_add != 0 && F0 != nullptr;
+    const long epi_delta = t_epi_delta;
+    const bool mul_epi = t_epi_mul != 1.0f && F0 != nullptr;
+    const __m256 vmul = _mm256_set1_ps(t_epi_mul);
+    if (accum) {
+        #pragma GCC unroll 16
+        for (int r = 0; r < RM; ++r) {
+            float * cp0 = C0 + (size_t) r * (size_t) ldc;
+            float * cp1 = C1 + (size_t) r * (size_t) ldc;
+            float * dp0 = F0 ? F0 + (size_t) r * (size_t) ldF : cp0;
+            float * dp1 = F1 ? F1 + (size_t) r * (size_t) ldF : cp1;
+            __m256 res0 = _mm256_add_ps(e[r][0], o[r][0]);
+            __m256 c0 = _mm256_loadu_ps(cp0);
+            c0 = _mm256_add_ps(c0, res0);
+            if (add_epi) {
+                const float * oth0 = (const float *) ((const char *) dp0 + epi_delta);
+                c0 = _mm256_add_ps(c0, _mm256_loadu_ps(oth0));
+            }
+            if (mul_epi) c0 = _mm256_mul_ps(c0, vmul);
+            _mm256_storeu_ps(dp0, c0);
+            __m256 res1 = _mm256_add_ps(e[r][1], o[r][1]);
+            __m256 c1 = _mm256_loadu_ps(cp1);
+            c1 = _mm256_add_ps(c1, res1);
+            if (add_epi) {
+                const float * oth1 = (const float *) ((const char *) dp1 + epi_delta);
+                c1 = _mm256_add_ps(c1, _mm256_loadu_ps(oth1));
+            }
+            if (mul_epi) c1 = _mm256_mul_ps(c1, vmul);
+            _mm256_storeu_ps(dp1, c1);
+        }
+    } else {
+        const __m256 zero = _mm256_setzero_ps();
+        #pragma GCC unroll 16
+        for (int r = 0; r < RM; ++r) {
+            float * dp0 = F0 ? F0 + (size_t) r * (size_t) ldF : C0 + (size_t) r * (size_t) ldc;
+            float * dp1 = F1 ? F1 + (size_t) r * (size_t) ldF : C1 + (size_t) r * (size_t) ldc;
+            __m256 res0 = _mm256_add_ps(e[r][0], o[r][0]);
+            __m256 c0 = _mm256_add_ps(zero, res0);
+            if (add_epi) {
+                const float * oth0 = (const float *) ((const char *) dp0 + epi_delta);
+                c0 = _mm256_add_ps(c0, _mm256_loadu_ps(oth0));
+            }
+            if (mul_epi) c0 = _mm256_mul_ps(c0, vmul);
+            _mm256_storeu_ps(dp0, c0);
+            __m256 res1 = _mm256_add_ps(e[r][1], o[r][1]);
+            __m256 c1 = _mm256_add_ps(zero, res1);
+            if (add_epi) {
+                const float * oth1 = (const float *) ((const char *) dp1 + epi_delta);
+                c1 = _mm256_add_ps(c1, _mm256_loadu_ps(oth1));
+            }
+            if (mul_epi) c1 = _mm256_mul_ps(c1, vmul);
+            _mm256_storeu_ps(dp1, c1);
         }
     }
 }
@@ -1069,9 +1278,60 @@ static void eb_build_task_rows(long m, long piece_width, bool own, std::vector<e
     }
 }
 
+// Per-ablock row bounds for the 8-thread token layout: own T pieces occupy the
+// 16 rows starting at h->rb[ab->ci], while all other rows use the S scheme.
+// Splitting each S side into multiples of 6 plus a single remainder chunk keeps
+// 6-row kernel tiles intact; when an ablock owns T rows its interval is one
+// 16-row part (6+6+4). All ablocks get the same number of row parts so the
+// group scheduler can keep a column panel on one thread.
+static bool eb_a16_abi_bounds(const ws_header * h, int abi, int nparts, int * out) {
+    const ablock_t * ab = &h->ablocks[abi];
+    int chunks[32];
+    int n = 0;
+    auto add_side = [&](int len) {
+        while (len > 24) { chunks[n++] = 24; len -= 24; }
+        if (len > 0) chunks[n++] = len;
+    };
+    const bool own = ab->ci >= 0 && ab->ci < h->team_hint && ab->is == h->cb[ab->ci];
+    if (own) {
+        const int t0 = h->rb[ab->ci], t1 = h->rb[ab->ci + 1];
+        if (t1 - t0 != 16) return false;
+        add_side(t0);
+        chunks[n++] = 16;
+        add_side(128 - t1);
+    } else {
+        add_side(128);
+    }
+    if (n > nparts) return false;
+    while (n < nparts) {
+        int split = -1;
+        for (int k = 0; k < n && split < 0; ++k) if (chunks[k] >= 24) split = k;
+        for (int k = 0; k < n && split < 0; ++k)
+            if (chunks[k] >= 12 && chunks[k] % 6 == 0) split = k;
+        if (split < 0) return false;
+        const int v = chunks[split];
+        int a = (v / 2 / 6) * 6;
+        if (a < 6) a = 6;
+        if (v - a < 6) return false;
+        for (int k = n; k > split + 1; --k) chunks[k] = chunks[k - 1];
+        chunks[split] = a;
+        chunks[split + 1] = v - a;
+        ++n;
+    }
+    int acc = 0;
+    out[0] = 0;
+    for (int k = 0; k < nparts; ++k) {
+        acc += chunks[k];
+        out[k + 1] = acc;
+    }
+    return acc == 128;
+}
+
 static void eb_fill_uniform(ws_header * h) {
     h->uniform_ok = 0;
     h->uniform_ntasks = 0;
+    h->panel_ok = 0;
+    h->panel_rparts = 0;
     if (!h->custom_ok || h->nablocks <= 0 || h->npieces <= 0) return;
     std::vector<int> piece_order(h->npieces);
     for (int i = 0; i < h->npieces; ++i) piece_order[i] = i;
@@ -1120,21 +1380,74 @@ static void eb_fill_uniform(ws_header * h) {
         // More row parts let a core keep its activation rows in L2 while the
         // same row part runs across the column blocks of a socket; matrices
         // with few column blocks lose more weight locality than they gain.
-        const int rparts = h->nablocks >= 16 ? 4 : 2;
-        const int cparts = 4;
+        int rparts = h->nablocks >= 16 ? 4 : 2;
+        int cparts = 4;
+        bool special_all64 = false;
+        if (h->nablocks <= 8 && h->token_m >= 96) {
+            bool all64 = true;
+            for (int abi = 0; abi < h->nablocks; ++abi) {
+                if (h->ablocks[abi].width != 64) { all64 = false; break; }
+            }
+            if (all64) { rparts = 4; cparts = 2; special_all64 = true; }
+        }
+        if (!special_all64 && h->nablocks > 0) {
+            // Keep about four 8-column blocks (32 columns) per panel task: this
+            // balances activation rereads, weight-slice cache pressure and task tail.
+            const int mb0 = (int) (h->ablocks[0].width / 8);
+            if (mb0 > 4 && (mb0 % 4) == 0) {
+                const int cp = mb0 / 4;
+                const bool a16_abi = h->token_m == 128 && h->team_hint == 8;
+                const long rp_eff = a16_abi ? 7 :
+                    ((h->token_m == 128 && (long) h->nablocks * (long) cp * 6 <= 1024) ? 6 : (long) rparts);
+                if (cp <= 64 && (long) h->nablocks * (long) cp * rp_eff <= 1024) {
+                    cparts = cp;
+                }
+            }
+        }
         if (ok && rparts <= 64 && cparts <= 64) {
             int rbounds[65];
-            const int nrp = partition_m(h->token_m, rparts, rbounds);
+            int nrp;
+            // For 128-token batches the default split uses six row parts aligned to 6-row kernel
+            // tiles: rows = 24,24,24,20,18,18 (only the fourth part carries the 2-token remainder
+            // and the last part is a full 18 rows). With 8 logical threads the OpenBLAS row pieces
+            // are 8 tokens wide and an owned column block has a 16-row T-scheme piece at rows
+            // h->rb[ab->ci]..h->rb[ab->ci]+16; per-ablock bounds then place that piece in its own
+            // 16-row part (6+6+4) and split each S side into multiples of 6 plus one remainder
+            // chunk (7 parts per ablock), which leaves only the unavoidable 8 remainder rows per
+            // ablock. The group scheduler keeps each weight slice on one thread in both cases.
+            const bool a16_abi = h->token_m == 128 && h->nablocks > 0 && cparts > 0 && h->team_hint == 8;
+            const int need_rparts = a16_abi ? 7 : 6;
+            const bool use_r6 = h->token_m == 128 && h->nablocks > 0 && cparts > 0 &&
+                (long) h->nablocks * (long) cparts * need_rparts <= 1024;
+            if (use_r6) {
+                static const int bounds[7] = { 0, 24, 48, 72, 92, 110, 128 };
+                if (a16_abi) {
+                    nrp = partition_m(128, 7, rbounds);
+                    rparts = 7;
+                } else {
+                    memcpy(rbounds, bounds, sizeof(bounds));
+                    nrp = 6;
+                    rparts = 6;
+                }
+            } else {
+                nrp = partition_m(h->token_m, rparts, rbounds);
+            }
             const int task_cap = 1024;
             for (int abi = 0; abi < h->nablocks && ok; ++abi) {
                 if (h->panel_nsegs[abi] <= 0) { ok = false; break; }
                 const ablock_t * ab = &h->ablocks[abi];
                 const int mb = (int) (ab->width / 8);
                 if (mb <= 0) { ok = false; break; }
+                int ab_bounds[65];
+                const int * ruse = rbounds;
+                if (use_r6 && a16_abi) {
+                    if (!eb_a16_abi_bounds(h, abi, rparts, ab_bounds)) { ok = false; break; }
+                    ruse = ab_bounds;
+                }
                 int cbounds[65];
                 const int ncp = partition_m(mb, cparts, cbounds);
                 for (int j = 0; j < nrp; ++j) {
-                    const int r0 = rbounds[j], rows = rbounds[j+1] - rbounds[j];
+                    const int r0 = ruse[j], rows = ruse[j+1] - ruse[j];
                     if (rows <= 0) continue;
                     for (int q = 0; q < ncp; ++q) {
                         const int b0 = cbounds[q], nb = cbounds[q+1] - cbounds[q];
@@ -1146,12 +1459,52 @@ static void eb_fill_uniform(ws_header * h) {
                 }
             }
         }
-        if (ok && !tasks.empty()) panel_done = true;
-        else tasks.clear();
+        if (ok && !tasks.empty()) { panel_done = true; h->panel_rparts = (rparts < h->token_m ? rparts : h->token_m); }
+        else { panel_done = false; h->panel_rparts = 0; tasks.clear(); }
     }
     if (panel_done) {
         h->panel_ok = 1;
     } else {
+        bool slice_done = false;
+        if (h->token_m > 256 && (h->team_hint == 8 || h->team_hint == 16) &&
+            h->nablocks > 0 && h->npieces > 0 &&
+            (long) h->nablocks * (long) h->npieces <= 1024) {
+            // Large batches: split each (ablock, piece) task into row slices so the
+            // dynamic scheduler can balance remainder work and keep each socket's
+            // packed copy local. Slice starts are multiples of 12 rows, which match
+            // the 6+6 kernel-call pattern and never cut a group boundary. Pieces of
+            // at most 96 rows are left on the legacy segment path.
+            const int base_tasks = h->nablocks * h->npieces;
+            const int max_slices = 1024 / base_tasks;
+            bool slice_ok = max_slices > 1;
+            bool any_split = false;
+            for (int pidx = 0; pidx < h->npieces; ++pidx) {
+                if (h->pieces[pidx].width > 96) { any_split = true; break; }
+            }
+            if (!any_split) slice_ok = false;
+            for (int abi = 0; abi < h->nablocks && slice_ok; ++abi) {
+                for (int pidx = 0; pidx < h->npieces; ++pidx) {
+                    const int w = h->pieces[pidx].width;
+                    if (w <= 0) continue;
+                    const int need = (w + 95) / 96;
+                    const int ns = need < max_slices ? need : max_slices;
+                    int target = (w + ns - 1) / ns;
+                    target = ((target + 11) / 12) * 12;
+                    if (target < 12) target = 12;
+                    for (int off = 0; off < w; off += target) {
+                        int rows = w - off;
+                        if (rows > target) rows = target;
+                        if (tasks.size() >= 1024) { slice_ok = false; break; }
+                        tasks.push_back({ abi, h->pieces[pidx].start + off, rows,
+                                          (uint64_t) (uint32_t) pidx, -1, 0 });
+                    }
+                    if (!slice_ok) break;
+                }
+            }
+            if (slice_ok) slice_done = true;
+            else tasks.clear();
+        }
+        if (!slice_done) {
         // Split long segments so the task list is fine-grained enough for load balancing:
         // about 36 rows per task balances the tail wait under background load while keeping
         // the packed weight slice hot in L1/L2 across the 6-row tiles of a task.
@@ -1172,6 +1525,7 @@ static void eb_fill_uniform(ws_header * h) {
                 r0 += rows;
                 left -= rows;
             }
+        }
         }
     }
     // Largest work first (LPT order for the dynamic task counter).
@@ -1216,7 +1570,12 @@ static void eb_fill_uniform(ws_header * h) {
         // socket consume the same activation rows together (L2/L3 reuse)
         // while each socket still reads its own packed weight copy.
         {
-            auto cmp = [](const eb_task_t & a, const eb_task_t & b) {
+            auto cmp = [h](const eb_task_t & a, const eb_task_t & b) {
+                if (h->panel_ok) {
+                    if (a.abi != b.abi) return a.abi < b.abi;
+                    if (a.b0 != b.b0) return a.b0 < b.b0;
+                    return a.r0 < b.r0;
+                }
                 if (a.r0 != b.r0) return a.r0 < b.r0;
                 if (a.abi != b.abi) return a.abi < b.abi;
                 return a.b0 < b.b0;
@@ -1233,61 +1592,80 @@ static void eb_fill_uniform(ws_header * h) {
 
 template <int NR, typename WT>
 static inline __attribute__((always_inline)) void eb_run_s_col(const WT * sa_ci, int wb0, int cb0, int fn, int kc, long lda, long ldcC,
-        const float * A_ci, float * Cbase, int arow_idx, int crow_idx, bool accum) {
+        const float * A_ci, float * Cbase, int arow_idx, int crow_idx, bool accum, float * Fbase, long ldF) {
     const float * Arow = A_ci + (size_t) arow_idx * (size_t) lda;
     float * Crow = Cbase + (size_t) crow_idx * (size_t) ldcC + (size_t) cb0 * 8;
+    float * Frow = Fbase ? Fbase + (size_t) crow_idx * (size_t) ldF + (size_t) cb0 * 8 : nullptr;
     const WT * wp[6];
-    for (int f = 0; f < fn; ++f) wp[f] = sa_ci + (size_t) (wb0 + f) * (size_t) kc * 8;
+    for (int f = 0; f < fn; ++f) wp[f] = sa_ci + (size_t) (wb0 + f) * (size_t) eb_wstride(kc);
     if (NR == 6) {
-        if (fn == 2) eb_fast_s_tile<6, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-        else eb_fast_s_tile<6, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
+        if (fn == 2) eb_fast_s_tile<6, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+        else eb_fast_s_tile<6, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
     } else if (NR == 4) {
-        if (fn == 2) eb_fast_s_tile<4, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-        else eb_fast_s_tile<4, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
+        if (fn == 2) eb_fast_s_tile<4, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+        else eb_fast_s_tile<4, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
     } else if (NR == 2) {
-        if (fn == 4) eb_fast_s_tile<2, 4, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-        else if (fn == 2) eb_fast_s_tile<2, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-        else eb_fast_s_tile<2, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
+        if (fn == 4) eb_fast_s_tile<2, 4, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+        else if (fn == 2) eb_fast_s_tile<2, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+        else eb_fast_s_tile<2, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
     } else {
-        if (fn == 6) eb_fast_s_tile<1, 6, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-        else if (fn == 2) eb_fast_s_tile<1, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-        else eb_fast_s_tile<1, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
+        if (fn == 6) eb_fast_s_tile<1, 6, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+        else if (fn == 2) eb_fast_s_tile<1, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+        else eb_fast_s_tile<1, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
     }
 }
 
 template <int NR, typename WT>
 static inline __attribute__((always_inline)) void eb_run_t_col(const WT * sa_ci, int wb0, int cb0, int fn, int kc, long lda, long ldcC,
-        const float * A_ci, float * Cbase, int arow_idx, int crow_idx, bool accum) {
+        const float * A_ci, float * Cbase, int arow_idx, int crow_idx, bool accum, float * Fbase, long ldF) {
     const float * Arow = A_ci + (size_t) arow_idx * (size_t) lda;
     float * Crow = Cbase + (size_t) crow_idx * (size_t) ldcC + (size_t) cb0 * 8;
+    float * Frow = Fbase ? Fbase + (size_t) crow_idx * (size_t) ldF + (size_t) cb0 * 8 : nullptr;
     const WT * wp[3];
-    for (int f = 0; f < fn; ++f) wp[f] = sa_ci + (size_t) (wb0 + f) * (size_t) kc * 8;
+    for (int f = 0; f < fn; ++f) wp[f] = sa_ci + (size_t) (wb0 + f) * (size_t) eb_wstride(kc);
     if (NR == 6) {
         if (fn == 2) {
-            eb_fast_t_tile<3, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-            eb_fast_t_tile<3, 2, WT>(wp, Arow + 3 * lda, lda, kc, Crow + 3 * ldcC, ldcC, accum);
-        } else eb_fast_t_tile<6, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
+            eb_fast_t_tile<3, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+            eb_fast_t_tile<3, 2, WT>(wp, Arow + 3 * lda, lda, kc, Crow + 3 * ldcC, ldcC, accum, Frow ? Frow + 3 * ldF : nullptr, ldF);
+        } else eb_fast_t_tile<6, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
     } else if (NR == 4) {
         if (fn == 3) {
-            eb_fast_t_tile<2, 3, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-            eb_fast_t_tile<2, 3, WT>(wp, Arow + 2 * lda, lda, kc, Crow + 2 * ldcC, ldcC, accum);
+            eb_fast_t_tile<2, 3, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+            eb_fast_t_tile<2, 3, WT>(wp, Arow + 2 * lda, lda, kc, Crow + 2 * ldcC, ldcC, accum, Frow ? Frow + 2 * ldF : nullptr, ldF);
         } else if (fn == 2) {
-            eb_fast_t_tile<2, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-            eb_fast_t_tile<2, 2, WT>(wp, Arow + 2 * lda, lda, kc, Crow + 2 * ldcC, ldcC, accum);
-        } else eb_fast_t_tile<4, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
+            eb_fast_t_tile<2, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+            eb_fast_t_tile<2, 2, WT>(wp, Arow + 2 * lda, lda, kc, Crow + 2 * ldcC, ldcC, accum, Frow ? Frow + 2 * ldF : nullptr, ldF);
+        } else eb_fast_t_tile<4, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
     } else if (NR == 2) {
-        if (fn == 3) eb_fast_t_tile<2, 3, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-        else if (fn == 2) eb_fast_t_tile<2, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
-        else eb_fast_t_tile<2, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
+        if (fn == 3) eb_fast_t_tile<2, 3, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+        else if (fn == 2) eb_fast_t_tile<2, 2, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
+        else eb_fast_t_tile<2, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
     } else {
-        eb_fast_t_tile<1, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum);
+        eb_fast_t_tile<1, 1, WT>(wp, Arow, lda, kc, Crow, ldcC, accum, Frow, ldF);
     }
 }
 
 template <int NR, typename WT>
+static inline __attribute__((always_inline)) void eb_run_t_pair(const WT * sa_ci, int wb0, int wb1, int cb0, int cb1, int kc,
+        long lda, long ldcC, const float * A_ci, float * Cbase, int arow_idx, int crow_idx, bool accum, float * Fbase, long ldF) {
+    static_assert(NR == 6, "paired T blocks are only used for 6-row groups");
+    const float * Arow = A_ci + (size_t) arow_idx * (size_t) lda;
+    float * C0 = Cbase + (size_t) crow_idx * (size_t) ldcC + (size_t) cb0 * 8;
+    float * C1 = Cbase + (size_t) crow_idx * (size_t) ldcC + (size_t) cb1 * 8;
+    float * F0 = Fbase ? Fbase + (size_t) crow_idx * (size_t) ldF + (size_t) cb0 * 8 : nullptr;
+    float * F1 = Fbase ? Fbase + (size_t) crow_idx * (size_t) ldF + (size_t) cb1 * 8 : nullptr;
+    const WT * w0 = sa_ci + (size_t) wb0 * (size_t) eb_wstride(kc);
+    const WT * w1 = sa_ci + (size_t) wb1 * (size_t) eb_wstride(kc);
+    eb_fast_t_tile2<3, WT>(w0, w1, Arow, lda, kc, C0, C1, ldcC, accum, F0, F1, ldF);
+    eb_fast_t_tile2<3, WT>(w0, w1, Arow + 3 * lda, lda, kc, C0 + 3 * ldcC, C1 + 3 * ldcC, ldcC, accum,
+                           F0 ? F0 + 3 * ldF : nullptr, F1 ? F1 + 3 * ldF : nullptr, ldF);
+}
+
+template <int NR, typename WT>
+__attribute__((aligned(4096)))
 static void eb_run_class(const WT * sa_ci, uint64_t tm, const std::vector<eb_row_group> & groups, int rb_start, int rb_end,
         int mb, int kc, long lda, long ldcC, const float * A_ci, float * Cbase, int a_off, int c_off, bool accum,
-        int bit_off, int cb_off) {
+        int bit_off, int cb_off, float * Fbase, long ldF) {
     int tiles[1024];
     int ntiles = 0;
     for (int j = rb_start; j < rb_end; ++j) {
@@ -1306,6 +1684,47 @@ static void eb_run_class(const WT * sa_ci, uint64_t tm, const std::vector<eb_row
         }
     }
     if (ntiles == 0) return;
+    if (NR == 6) {
+        int tlist[64];
+        int nt = 0;
+        for (int bb = 0; bb < mb; ++bb) {
+            if (((tm >> (bit_off + bb)) & 1ULL) != 0) {
+                if (nt < 64) tlist[nt++] = bb;
+            }
+        }
+        for (int pi = 0; pi < nt; pi += 2) {
+            for (int ti = 0; ti < ntiles; ++ti) {
+                const int arow = tiles[ti] - a_off;
+                const int crow = tiles[ti] - c_off;
+                if (pi + 1 < nt) {
+                    eb_run_t_pair<6, WT>(sa_ci, tlist[pi], tlist[pi + 1], cb_off + tlist[pi], cb_off + tlist[pi + 1],
+                                         kc, lda, ldcC, A_ci, Cbase, arow, crow, accum, Fbase, ldF);
+                } else {
+                    eb_run_t_col<6, WT>(sa_ci, tlist[pi], cb_off + tlist[pi], 1, kc, lda, ldcC, A_ci, Cbase, arow, crow,
+                                        accum, Fbase, ldF);
+                }
+            }
+        }
+        int b = 0;
+        while (b < mb) {
+            while (b < mb && (((tm >> (bit_off + b)) & 1ULL) != 0)) ++b;
+            int len = 0;
+            while (b + len < mb && (((tm >> (bit_off + b + len)) & 1ULL) == 0)) ++len;
+            if (len <= 0) break;
+            for (int b0 = b; b0 < b + len; ) {
+                const int rem = (b + len) - b0;
+                const int fn = rem >= 2 ? 2 : 1;
+                for (int ti = 0; ti < ntiles; ++ti) {
+                    const int arow = tiles[ti] - a_off;
+                    const int crow = tiles[ti] - c_off;
+                    eb_run_s_col<6, WT>(sa_ci, b0, cb_off + b0, fn, kc, lda, ldcC, A_ci, Cbase, arow, crow, accum, Fbase, ldF);
+                }
+                b0 += fn;
+            }
+            b += len;
+        }
+        return;
+    }
     int b = 0;
     while (b < mb) {
         const bool isT = ((tm >> (bit_off + b)) & 1ULL) != 0;
@@ -1322,13 +1741,13 @@ static void eb_run_class(const WT * sa_ci, uint64_t tm, const std::vector<eb_row
             if (!isT && NR == 2) { if (rem >= 4) fn = 4; else if (rem >= 2) fn = 2; else fn = 1; }
             if (!isT && NR >= 4) { fn = rem >= 2 ? 2 : 1; }
             if (isT && NR == 6) { fn = rem >= 2 ? 2 : 1; }
-            if (isT && NR == 4) { fn = rem >= 3 ? 3 : (rem == 2 ? 2 : 1); }
+            if (isT && NR == 4) { fn = rem == 4 ? 2 : (rem >= 3 ? 3 : (rem == 2 ? 2 : 1)); }
             if (isT && NR == 2) { fn = rem >= 3 ? 3 : (rem == 2 ? 2 : 1); }
             for (int ti = 0; ti < ntiles; ++ti) {
                 const int arow = tiles[ti] - a_off;
                 const int crow = tiles[ti] - c_off;
-                if (isT) eb_run_t_col<NR, WT>(sa_ci, b0, cb_off + b0, fn, kc, lda, ldcC, A_ci, Cbase, arow, crow, accum);
-                else     eb_run_s_col<NR, WT>(sa_ci, b0, cb_off + b0, fn, kc, lda, ldcC, A_ci, Cbase, arow, crow, accum);
+                if (isT) eb_run_t_col<NR, WT>(sa_ci, b0, cb_off + b0, fn, kc, lda, ldcC, A_ci, Cbase, arow, crow, accum, Fbase, ldF);
+                else     eb_run_s_col<NR, WT>(sa_ci, b0, cb_off + b0, fn, kc, lda, ldcC, A_ci, Cbase, arow, crow, accum, Fbase, ldF);
             }
             b0 += fn;
         }
@@ -1339,17 +1758,32 @@ static void eb_run_class(const WT * sa_ci, uint64_t tm, const std::vector<eb_row
 template <typename WT>
 static void eb_dispatch_class(const WT * sa_ci, uint64_t tm, const std::vector<eb_row_group> & groups, int rb_start, int rb_end,
         int mb, int kc, long lda, long ldcC, const float * A_ci, float * Cbase, int a_off, int c_off, int nr, bool accum,
-        int bit_off = 0, int cb_off = 0) {
+        int bit_off = 0, int cb_off = 0, float * Fbase = nullptr, long ldF = 0) {
     switch (nr) {
-        case 6: eb_run_class<6, WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off, accum, bit_off, cb_off); break;
-        case 4: eb_run_class<4, WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off, accum, bit_off, cb_off); break;
-        case 2: eb_run_class<2, WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off, accum, bit_off, cb_off); break;
-        default: eb_run_class<1, WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off, accum, bit_off, cb_off); break;
+        case 6: eb_run_class<6, WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off, accum, bit_off, cb_off, Fbase, ldF); break;
+        case 4: eb_run_class<4, WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off, accum, bit_off, cb_off, Fbase, ldF); break;
+        case 2: eb_run_class<2, WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off, accum, bit_off, cb_off, Fbase, ldF); break;
+        default: eb_run_class<1, WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, ldcC, A_ci, Cbase, a_off, c_off, accum, bit_off, cb_off, Fbase, ldF); break;
     }
 }
 
 static inline void eb_glu_store_row(const ws_header * h, long row, long col, int n,
         const float * uprow, long N) {
+    if (h->gelu_active) {
+        float * out = h->gelu_out + (size_t) row * (size_t) N + (size_t) col;
+        ggml_cpu_gelu_row_f32(n, out, uprow);
+        if (h->gelu_gate) {
+            const float * g = h->gelu_gate + (size_t) row * (size_t) N + (size_t) col;
+            int i = 0;
+#if defined(__AVX2__)
+            for (; i + 8 <= n; i += 8) {
+                _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(out + i), _mm256_loadu_ps(g + i)));
+            }
+#endif
+            for (; i < n; ++i) out[i] = out[i] * g[i];
+        }
+        return;
+    }
     if (h->add_active) {
         const float * o = h->add_other + (size_t) row * (size_t) N + (size_t) col;
         float * out = h->add_out + (size_t) row * (size_t) N + (size_t) col;
@@ -1403,32 +1837,117 @@ static void eb_run_panel_task(const ws_header * h, int abi, int row_start, int r
         has_nr |= 1u << (g.nr == 8 ? 4 : g.nr);
     }
     t_cscratch.resize((size_t) row_count * (size_t) subw);
+    const long lda = (long) K;
+    const long col = ab->is + (long) b0 * 8;
+    const bool add_direct = h->add_active && h->add_direct;
+    const bool scale_direct = h->scale_active && !h->add_active && !h->glu_active && !h->gelu_active;
+    const bool fuse_out = !(h->glu_active || h->add_active || h->gelu_active || h->scale_active);
+    const bool direct_out = fuse_out || add_direct || scale_direct;
+    float * const out_base = add_direct ? h->add_out : (scale_direct ? h->scale_out : C);
+    float * const Fbase = direct_out ? out_base + (size_t) row_start * (size_t) N + (size_t) col : nullptr;
+    long pad_off = 0;
     for (int cidx = 0; cidx < h->nchunks; ++cidx) {
         const int kc = (int) h->chunk_l[cidx];
         const long ls = h->chunk_pl[cidx];
-        const WT * sa = packed_w + (size_t) ls * (size_t) N + (size_t) kc * (size_t) ab->prefix_cols
-                         + (size_t) b0 * (size_t) kc * 8;
-        const float * A_ci = A_src + (size_t) row_start * (size_t) K + (size_t) ls;
+        const long wstride = eb_wstride(kc);
+        const WT * sa = packed_w + (size_t) ls * (size_t) N + (size_t) pad_off * (size_t) (N / 8)
+                         + (size_t) (ab->prefix_cols / 8) * (size_t) wstride + (size_t) b0 * (size_t) wstride;
+        pad_off += eb_chunk_pad(kc);
+        const float * A_ci = A_src + (size_t) row_start * (size_t) lda + (size_t) ls;
+        float * const Fcur = (direct_out && cidx == h->nchunks - 1) ? Fbase : nullptr;
         for (int qi = 0; qi < nuniq; ++qi) {
             const uint64_t tm = uniq[qi];
             for (int nr : { 6, 4, 2, 1 }) {
                 if (!(has_nr & (1u << nr))) continue;
-                eb_dispatch_class<WT>(sa, tm, groups, 0, (int) groups.size(), nb, kc, K, subw,
-                                  A_ci, t_cscratch.data(), 0, 0, nr, cidx > 0);
+                eb_dispatch_class<WT>(sa, tm, groups, 0, (int) groups.size(), nb, kc, lda, subw,
+                                  A_ci, t_cscratch.data(), 0, 0, nr, cidx > 0, 0, 0, Fcur, N);
             }
         }
     }
+    if (direct_out) return;
+    if (h->glu_active) {
+        ggml_cpu_glu_rows_f32(h->glu_op, h->glu_swapped, row_count, subw,
+            h->glu_out + (size_t) row_start * (size_t) N + (size_t) col, N,
+            t_cscratch.data(), subw,
+            h->glu_gate + (size_t) row_start * (size_t) N + (size_t) col, N, h->glu_x_current);
+        return;
+    }
+    if (h->gelu_active) {
+        ggml_cpu_gelu_rows_f32(row_count, subw,
+            h->gelu_out + (size_t) row_start * (size_t) N + (size_t) col, N,
+            t_cscratch.data(), subw,
+            h->gelu_gate ? h->gelu_gate + (size_t) row_start * (size_t) N + (size_t) col : nullptr, N);
+        return;
+    }
+    for (int r = 0; r < row_count; ++r) {
+        eb_glu_store_row(h, row_start + r, col, subw, t_cscratch.data() + (size_t) r * (size_t) subw, N);
+    }
+}
+
+// Fused gate/up panel task: computes the same output tile for the two matrices that
+// feed a GLU epilogue using half-width column panels, then applies GLU directly on
+// the two resident scratch tiles (the intermediate gate tensor is never written).
+static void eb_run_panel_task_pair_glu(const ws_header * h, const ws_header * h1, int abi,
+        int row_start, int row_count, int b0, int nb, long N, long K,
+        const float * A_src, const float * packed0, const float * packed1) {
+    const ablock_t * ab = &h->ablocks[abi];
+    const int row_end = row_start + row_count;
+    const int subw = nb * 8;
+    const uint64_t mask = nb >= 64 ? ~0ULL : ((1ULL << nb) - 1ULL);
+    static thread_local std::vector<eb_row_group> groups;
+    static thread_local std::vector<float> t_cscratch0, t_cscratch1;
+    groups.clear();
+    uint64_t uniq[16];
+    int nuniq = 0;
+    for (int si = 0; si < h->panel_nsegs[abi]; ++si) {
+        const eb_seg_t & sg = h->panel_segs[abi][si];
+        const int s0 = sg.start > row_start ? sg.start : row_start;
+        const int s1 = sg.start + sg.rows < row_end ? sg.start + sg.rows : row_end;
+        if (s1 <= s0) continue;
+        const uint64_t tm = (sg.tm >> b0) & mask;
+        int r = s0 - row_start, rem = s1 - s0;
+        while (rem >= 6) { groups.push_back({ r, 6, tm }); r += 6; rem -= 6; }
+        if (rem > 3) { groups.push_back({ r, 4, tm }); r += 4; rem -= 4; }
+        if (rem > 1) { groups.push_back({ r, 2, tm }); r += 2; rem -= 2; }
+        if (rem > 0) { groups.push_back({ r, 1, tm }); r += 1; rem -= 1; }
+    }
+    unsigned has_nr = 0;
+    for (const auto & g : groups) {
+        bool found = false;
+        for (int q = 0; q < nuniq; ++q) if (uniq[q] == g.tmask) { found = true; break; }
+        if (!found && nuniq < 16) uniq[nuniq++] = g.tmask;
+        has_nr |= 1u << (g.nr == 8 ? 4 : g.nr);
+    }
+    t_cscratch0.resize((size_t) row_count * (size_t) subw);
+    t_cscratch1.resize((size_t) row_count * (size_t) subw);
+    const long lda = (long) K;
     const long col = ab->is + (long) b0 * 8;
-    if (h->glu_active || h->add_active) {
-        for (int r = 0; r < row_count; ++r) {
-            eb_glu_store_row(h, row_start + r, col, subw, t_cscratch.data() + (size_t) r * (size_t) subw, N);
-        }
-    } else {
-        for (int r = 0; r < row_count; ++r) {
-            eb_copy_f32(C + (size_t) (row_start + r) * (size_t) N + (size_t) col,
-                        t_cscratch.data() + (size_t) r * (size_t) subw, (size_t) subw);
+    long pad_off = 0;
+    for (int cidx = 0; cidx < h->nchunks; ++cidx) {
+        const int kc = (int) h->chunk_l[cidx];
+        const long ls = h->chunk_pl[cidx];
+        const long wstride = eb_wstride(kc);
+        const size_t slice_off = (size_t) ls * (size_t) N + (size_t) pad_off * (size_t) (N / 8)
+                               + (size_t) (ab->prefix_cols / 8) * (size_t) wstride + (size_t) b0 * (size_t) wstride;
+        pad_off += eb_chunk_pad(kc);
+        const float * sa0 = packed0 + slice_off;
+        const float * sa1 = packed1 + slice_off;
+        const float * A_ci = A_src + (size_t) row_start * (size_t) lda + (size_t) ls;
+        for (int qi = 0; qi < nuniq; ++qi) {
+            const uint64_t tm = uniq[qi];
+            for (int nr : { 6, 4, 2, 1 }) {
+                if (!(has_nr & (1u << nr))) continue;
+                eb_dispatch_class<float>(sa0, tm, groups, 0, (int) groups.size(), nb, kc, lda, subw,
+                                  A_ci, t_cscratch0.data(), 0, 0, nr, cidx > 0, 0, 0, nullptr, 0);
+                eb_dispatch_class<float>(sa1, tm, groups, 0, (int) groups.size(), nb, kc, lda, subw,
+                                  A_ci, t_cscratch1.data(), 0, 0, nr, cidx > 0, 0, 0, nullptr, 0);
+            }
         }
     }
+    ggml_cpu_glu_rows_f32(h1->glu_op, h1->glu_swapped, row_count, subw,
+        h1->glu_out + (size_t) row_start * (size_t) N + (size_t) col, N,
+        t_cscratch1.data(), subw,
+        t_cscratch0.data(), subw, h1->glu_x_current);
 }
 
 // Uniform-tmask executor: when every row of an ablock uses the same S/T scheme,
@@ -1441,7 +1960,6 @@ static void eb_run_uniform_task(const ws_header * h, int abi, int row_start, int
     const ablock_t * ab = &h->ablocks[abi];
     const int m = (int) ab->width;
     const int mb = m / 8;
-    float * Cbase = C + (size_t) row_start * (size_t) N + (size_t) ab->is;
     static thread_local std::vector<eb_row_group> groups;
     groups.clear();
     int r = 0, rem = row_count;
@@ -1464,26 +1982,46 @@ static void eb_run_uniform_task(const ws_header * h, int abi, int row_start, int
         const int rend = groups[rb_end - 1].r0 + groups[rb_end - 1].nr;
         const int nrows = rend - rstart;
         t_cscratch.resize((size_t) nrows * (size_t) m);
+        const long lda = (long) K;
+        const bool add_direct = h->add_active && h->add_direct;
+        const bool scale_direct = h->scale_active && !h->add_active && !h->glu_active && !h->gelu_active;
+        const bool fuse_out = !(h->glu_active || h->add_active || h->gelu_active || h->scale_active);
+        const bool direct_out = fuse_out || add_direct || scale_direct;
+        float * const out_base = add_direct ? h->add_out : (scale_direct ? h->scale_out : C);
+        float * const Fbase = direct_out ? out_base + (size_t) (row_start + rstart) * (size_t) N + (size_t) ab->is : nullptr;
+        long pad_off = 0;
         for (int cidx = 0; cidx < h->nchunks; ++cidx) {
             const int kc = (int) h->chunk_l[cidx];
             const long ls = h->chunk_pl[cidx];
-            const WT * sa_ci = packed_w + (size_t) ls * (size_t) N + (size_t) kc * (size_t) ab->prefix_cols;
-            const float * A_ci = A_src + (size_t) (row_start + rstart) * (size_t) K + (size_t) ls;
+            const long wstride = eb_wstride(kc);
+            const WT * sa_ci = packed_w + (size_t) ls * (size_t) N + (size_t) pad_off * (size_t) (N / 8)
+                               + (size_t) (ab->prefix_cols / 8) * (size_t) wstride;
+            pad_off += eb_chunk_pad(kc);
+            const float * A_ci = A_src + (size_t) (row_start + rstart) * (size_t) lda + (size_t) ls;
+            float * const Fcur = (direct_out && cidx == h->nchunks - 1) ? Fbase : nullptr;
             for (int nr : { 6, 4, 2, 1 }) {
-                eb_dispatch_class<WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, K, m, A_ci,
-                                  t_cscratch.data(), rstart, rstart, nr, cidx > 0);
+                eb_dispatch_class<WT>(sa_ci, tm, groups, rb_start, rb_end, mb, kc, lda, m, A_ci,
+                                  t_cscratch.data(), rstart, rstart, nr, cidx > 0, 0, 0, Fcur, N);
             }
         }
-        if (h->glu_active || h->add_active) {
-            for (int rr = 0; rr < nrows; ++rr) {
-                eb_glu_store_row(h, row_start + rstart + rr, ab->is, m,
-                                 t_cscratch.data() + (size_t) rr * (size_t) m, N);
-            }
-        } else {
-            for (int rr = 0; rr < nrows; ++rr) {
-                eb_copy_f32(Cbase + (size_t) (rstart + rr) * (size_t) N,
-                            t_cscratch.data() + (size_t) rr * (size_t) m, (size_t) m);
-            }
+        if (direct_out) continue;
+        if (h->glu_active) {
+            ggml_cpu_glu_rows_f32(h->glu_op, h->glu_swapped, nrows, m,
+                h->glu_out + (size_t) (row_start + rstart) * (size_t) N + (size_t) ab->is, N,
+                t_cscratch.data(), m,
+                h->glu_gate + (size_t) (row_start + rstart) * (size_t) N + (size_t) ab->is, N, h->glu_x_current);
+            continue;
+        }
+        if (h->gelu_active) {
+            ggml_cpu_gelu_rows_f32(nrows, m,
+                h->gelu_out + (size_t) (row_start + rstart) * (size_t) N + (size_t) ab->is, N,
+                t_cscratch.data(), m,
+                h->gelu_gate ? h->gelu_gate + (size_t) (row_start + rstart) * (size_t) N + (size_t) ab->is : nullptr, N);
+            continue;
+        }
+        for (int rr = 0; rr < nrows; ++rr) {
+            eb_glu_store_row(h, row_start + rstart + rr, ab->is, m,
+                             t_cscratch.data() + (size_t) rr * (size_t) m, N);
         }
     }
 }
@@ -1491,16 +2029,37 @@ static void eb_run_uniform_task(const ws_header * h, int abi, int row_start, int
 // One task: one (ablock, row piece) output tile for the chunks [g0, g1).
 template <typename WT>
 static void eb_run_task(const ws_header * h, int abi, int pci, bool own, long K, long N,
-        const float * A_src, float * C, const WT * packed_w) {
+        const float * A_src, float * C, const WT * packed_w, int slice_start = 0, int slice_rows = 0) {
     static constexpr int ROWBLOCK_ROWS = 96;
     const ablock_t * ab = &h->ablocks[abi];
     const piece_t * pc = &h->pieces[pci];
     const int m = (int) ab->width;
     const int mb = m / 8;
-    float * Cbase = C + (size_t) pc->start * (size_t) N + (size_t) ab->is;
     static thread_local std::vector<eb_row_group> groups;
     groups.clear();
     eb_build_task_rows((long) m, pc->width, own, groups);
+    int row_base = pc->start;
+    if (slice_rows > 0 && (slice_start > 0 || slice_rows < pc->width)) {
+        static thread_local std::vector<eb_row_group> filtered;
+        filtered.clear();
+        filtered.reserve(groups.size() + 4);
+        const int s0 = slice_start;
+        const int s1 = slice_start + slice_rows;
+        for (const auto & g0 : groups) {
+            const int gs = g0.r0, ge = g0.r0 + g0.nr;
+            const int a = gs > s0 ? gs : s0;
+            const int b = ge < s1 ? ge : s1;
+            if (b <= a) continue;
+            int rel = a - s0, left = b - a;
+            const uint64_t tm = g0.tmask;
+            while (left >= 6) { filtered.push_back({ rel, 6, tm }); rel += 6; left -= 6; }
+            if (left > 3) { filtered.push_back({ rel, 4, tm }); rel += 4; left -= 4; }
+            if (left > 1) { filtered.push_back({ rel, 2, tm }); rel += 2; left -= 2; }
+            if (left > 0) { filtered.push_back({ rel, 1, tm }); rel += 1; left -= 1; }
+        }
+        groups.swap(filtered);
+        row_base += s0;
+    }
     static thread_local std::vector<float> t_cscratch;
     const int ng = (int) groups.size();
     int gi = 0;
@@ -1534,21 +2093,111 @@ static void eb_run_task(const ws_header * h, int abi, int pci, bool own, long K,
                 nk++;
             }
         }
+        const long lda = (long) K;
+        const bool add_direct = h->add_active && h->add_direct;
+        const bool scale_direct = h->scale_active && !h->add_active && !h->glu_active && !h->gelu_active;
+        const bool fuse_out = !(h->glu_active || h->add_active || h->gelu_active || h->scale_active);
+        const bool direct_out = fuse_out || add_direct || scale_direct;
+        float * const out_base = add_direct ? h->add_out : (scale_direct ? h->scale_out : C);
+        float * const Fbase = direct_out ? out_base + (size_t) (row_base + rstart) * (size_t) N + (size_t) ab->is : nullptr;
+        long pad_off = 0;
         for (int cidx = 0; cidx < h->nchunks; ++cidx) {
             const int kc = (int) h->chunk_l[cidx];
             const long ls = h->chunk_pl[cidx];
-            const WT * sa_ci = packed_w + (size_t) ls * (size_t) N + (size_t) kc * (size_t) ab->prefix_cols;
-            const float * A_ci = A_src + (size_t) (pc->start + rstart) * (size_t) K + (size_t) ls;
+            const long wstride = eb_wstride(kc);
+            const WT * sa_ci = packed_w + (size_t) ls * (size_t) N + (size_t) pad_off * (size_t) (N / 8)
+                               + (size_t) (ab->prefix_cols / 8) * (size_t) wstride;
+            pad_off += eb_chunk_pad(kc);
+            const float * A_ci = A_src + (size_t) (row_base + rstart) * (size_t) lda + (size_t) ls;
+            float * const Fcur = (direct_out && cidx == h->nchunks - 1) ? Fbase : nullptr;
             for (int q = 0; q < nk; ++q) {
-                eb_dispatch_class<WT>(sa_ci, keys_tm[q], groups, rb_start, rb_end, mb, kc, K, m, A_ci,
-                                  t_cscratch.data(), rstart, rstart, keys_nr[q], cidx > 0);
+                eb_dispatch_class<WT>(sa_ci, keys_tm[q], groups, rb_start, rb_end, mb, kc, lda, m, A_ci,
+                                  t_cscratch.data(), rstart, rstart, keys_nr[q], cidx > 0, 0, 0, Fcur, N);
             }
         }
+        if (direct_out) continue;
+        if (h->glu_active) {
+            ggml_cpu_glu_rows_f32(h->glu_op, h->glu_swapped, nrows, m,
+                h->glu_out + (size_t) (row_base + rstart) * (size_t) N + (size_t) ab->is, N,
+                t_cscratch.data(), m,
+                h->glu_gate + (size_t) (row_base + rstart) * (size_t) N + (size_t) ab->is, N, h->glu_x_current);
+            continue;
+        }
+        if (h->gelu_active) {
+            ggml_cpu_gelu_rows_f32(nrows, m,
+                h->gelu_out + (size_t) (row_base + rstart) * (size_t) N + (size_t) ab->is, N,
+                t_cscratch.data(), m,
+                h->gelu_gate ? h->gelu_gate + (size_t) (row_base + rstart) * (size_t) N + (size_t) ab->is : nullptr, N);
+            continue;
+        }
         for (int r = 0; r < nrows; ++r) {
-            eb_copy_f32(Cbase + (size_t) (rstart + r) * (size_t) N,
-                        t_cscratch.data() + (size_t) r * (size_t) m, (size_t) m);
+            eb_glu_store_row(h, row_base + rstart + r, ab->is, m,
+                             t_cscratch.data() + (size_t) r * (size_t) m, N);
         }
     }
+}
+
+static bool eb_pair_compatible(const ws_header * a, const ws_header * b) {
+    if (!a->supported || !b->supported || !a->custom_ok || !b->custom_ok || !a->panel_ok || !b->panel_ok ||
+        !a->uniform_ok || !b->uniform_ok) return false;
+    if (a->token_m != b->token_m || a->nablocks != b->nablocks || a->nchunks != b->nchunks ||
+        a->uniform_ntasks != b->uniform_ntasks || a->panel_rparts != b->panel_rparts ||
+        a->tasks_s0 != b->tasks_s0) return false;
+    if (a->n_w_copies != b->n_w_copies) return false;
+    if (memcmp(a->chunk_l, b->chunk_l, sizeof(long) * (size_t) a->nchunks) != 0) return false;
+    if (memcmp(a->chunk_pl, b->chunk_pl, sizeof(long) * (size_t) a->nchunks) != 0) return false;
+    if (memcmp(a->ablocks, b->ablocks, sizeof(ablock_t) * (size_t) a->nablocks) != 0) return false;
+    for (int i = 0; i < a->nablocks; ++i) {
+        if (a->panel_nsegs[i] != b->panel_nsegs[i]) return false;
+        if (memcmp(a->panel_segs[i], b->panel_segs[i], sizeof(eb_seg_t) * (size_t) a->panel_nsegs[i]) != 0) return false;
+    }
+    return true;
+}
+
+static pair_plan_t * eb_get_pair_plan(ws_header * h, int M, int N, int K, int logical, int team) {
+    const int R = h->panel_rparts;
+    if (!h->panel_ok || !h->uniform_ok || !h->custom_ok || R <= 0) return nullptr;
+    const int nt = h->uniform_ntasks;
+    if (nt <= 0 || (nt % R) != 0 || (h->tasks_s0 % R) != 0 || ((nt - h->tasks_s0) % R) != 0) return nullptr;
+    std::lock_guard<std::mutex> lock(g_pair_plan_mutex);
+    for (const auto & up : g_pair_plans) {
+        const pair_plan_t * e = up.get();
+        if (e->M == M && e->N == N && e->K == K && e->logical == logical && e->team == team &&
+            e->rparts == R && (int) e->tasks.size() == nt * 2 && e->tasks_s0 == h->tasks_s0 * 2) {
+            return const_cast<pair_plan_t *>(e);
+        }
+    }
+    const int G2 = (nt * 2) / R;
+    if (G2 > 1024) return nullptr;
+    auto pp = std::make_unique<pair_plan_t>();
+    pp->M = M; pp->N = N; pp->K = K; pp->logical = logical; pp->team = team;
+    pp->rparts = R;
+    pp->tasks.reserve((size_t) nt * 2);
+    const int halves[2][2] = { { 0, h->tasks_s0 }, { h->tasks_s0, nt } };
+    for (int hf = 0; hf < 2; ++hf) {
+        const int base = halves[hf][0];
+        const int len = halves[hf][1] - base;
+        for (int off = 0; off < len; off += R) {
+            if (off + R > len) return nullptr;
+            const eb_task_t & t0 = h->uniform_tasks[base + off];
+            if (t0.nb != 4) return nullptr;
+            for (int j = 0; j < R; ++j) {
+                const eb_task_t & t = h->uniform_tasks[base + off + j];
+                if (t.abi != t0.abi || t.b0 != t0.b0 || t.nb != 4) return nullptr;
+            }
+            for (int half = 0; half < 2; ++half) {
+                for (int j = 0; j < R; ++j) {
+                    eb_task_t t = h->uniform_tasks[base + off + j];
+                    t.b0 += half * 2;
+                    t.nb = 2;
+                    pp->tasks.push_back(t);
+                }
+            }
+        }
+    }
+    pp->tasks_s0 = h->tasks_s0 * 2;
+    g_pair_plans.push_back(std::move(pp));
+    return g_pair_plans.back().get();
 }
 
 template <typename WT>
@@ -1556,11 +2205,70 @@ void run_driver_custom(ws_header * h, const ggml_compute_params * params, int M,
                 float * A, float * C, const WT * packed_w, float * bbuf,
                 float * act_packed, bool full_layout, bool prepacked) {
     (void) params; (void) bbuf; (void) act_packed; (void) full_layout; (void) prepacked;
+    t_epi_add = h->add_direct;
+    t_epi_delta = h->add_delta;
+    t_epi_mul = h->scale_active ? h->scale_factor : 1.0f;
     const int nablocks = h->nablocks;
     const int npieces = h->npieces;
     int * comp_ctr = (int *) &h->comp_ctr;
     const int comp_tasks = h->uniform_ok ? h->uniform_ntasks : nablocks * npieces;
     int task = 0;
+    const bool use_group_sched = h->uniform_ok && h->panel_ok && h->panel_rparts > 0 && params->nth > 1 &&
+                                 (h->uniform_ntasks % h->panel_rparts) == 0;
+    auto run_uniform_task = [&](const eb_task_t & ut) {
+        if (ut.nb > 0) {
+            eb_run_panel_task(h, ut.abi, ut.r0, ut.rows, ut.b0, ut.nb, N, K, A, C, packed_w);
+        } else if (ut.b0 < 0) {
+            const int pidx = (int) ut.tm;
+            const piece_t * pc = &h->pieces[pidx];
+            const ablock_t * ab = &h->ablocks[ut.abi];
+            const bool own = (pc->region == ab->ci && ab->is == h->cb[ab->ci]);
+            eb_run_task(h, ut.abi, pidx, own, K, N, A, C, packed_w, ut.r0 - pc->start, ut.rows);
+        } else {
+            eb_run_uniform_task(h, ut.abi, ut.r0, ut.rows, ut.tm, N, K, A, C, packed_w);
+        }
+    };
+    auto run_half_groups = [&](int half, int base_task, int n_tasks) {
+        if (n_tasks <= 0) return;
+        const int R = h->panel_rparts;
+        const int G = n_tasks / R;
+        const int gbase = base_task / R;
+        for (;;) {
+            const int g = __atomic_fetch_add(&h->grp_ctr[half], 1, __ATOMIC_RELAXED);
+            if (g >= G) break;
+            const int gi = gbase + g;
+            const int base = base_task + g * R;
+            for (;;) {
+                const int j = __atomic_fetch_add(&h->grp_next[gi], 1, __ATOMIC_RELAXED);
+                if (j >= R) break;
+                run_uniform_task(h->uniform_tasks[base + j]);
+            }
+        }
+        for (int g = 0; g < G; ++g) {
+            const int gi = gbase + g;
+            if (__atomic_load_n(&h->grp_next[gi], __ATOMIC_RELAXED) >= R) continue;
+            const int base = base_task + g * R;
+            for (;;) {
+                const int j = __atomic_fetch_add(&h->grp_next[gi], 1, __ATOMIC_RELAXED);
+                if (j >= R) break;
+                run_uniform_task(h->uniform_tasks[base + j]);
+            }
+        }
+    };
+    if (use_group_sched && h->n_w_copies == 2 && h->tasks_s0 > 0 && h->tasks_s0 < h->uniform_ntasks) {
+        const int n0 = h->tasks_s0;
+        const int n1 = h->uniform_ntasks - h->tasks_s0;
+        const bool s1 = current_numa_node() == 1;
+        const int own_half = s1 ? 1 : 0;
+        const int oth_half = 1 - own_half;
+        run_half_groups(own_half, own_half == 0 ? 0 : n0, own_half == 0 ? n0 : n1);
+        run_half_groups(oth_half, oth_half == 0 ? 0 : n0, oth_half == 0 ? n0 : n1);
+        return;
+    }
+    if (use_group_sched) {
+        run_half_groups(0, 0, h->uniform_ntasks);
+        return;
+    }
     if (h->uniform_ok && h->n_w_copies == 2 && h->tasks_s0 > 0 && h->tasks_s0 < h->uniform_ntasks) {
         // The task list is split into the two sockets' halves so each socket reads only its own half of the packed
         // weight copies. Prefer the own half, but drain the other half as well: a team whose threads all run on one
@@ -1574,18 +2282,14 @@ void run_driver_custom(ws_header * h, const ggml_compute_params * params, int M,
         int * const ctrs[2] = { s1 ? &h->comp_ctr_s1 : comp_ctr, s1 ? comp_ctr : &h->comp_ctr_s1 };
         for (int pass = 0; pass < 2; ++pass) {
             while (next_task(ctrs[pass], ends[pass], task)) {
-                const eb_task_t & ut = h->uniform_tasks[bases[pass] + task];
-                if (ut.nb > 0) eb_run_panel_task(h, ut.abi, ut.r0, ut.rows, ut.b0, ut.nb, N, K, A, C, packed_w);
-                else eb_run_uniform_task(h, ut.abi, ut.r0, ut.rows, ut.tm, N, K, A, C, packed_w);
+                run_uniform_task(h->uniform_tasks[bases[pass] + task]);
             }
         }
         return;
     }
     while (next_task(comp_ctr, comp_tasks, task)) {
         if (h->uniform_ok) {
-            const eb_task_t & ut = h->uniform_tasks[task];
-            if (ut.nb > 0) eb_run_panel_task(h, ut.abi, ut.r0, ut.rows, ut.b0, ut.nb, N, K, A, C, packed_w);
-            else eb_run_uniform_task(h, ut.abi, ut.r0, ut.rows, ut.tm, N, K, A, C, packed_w);
+            run_uniform_task(h->uniform_tasks[task]);
         } else {
             const int abi = task % nablocks;
             const int psi = task / nablocks;
@@ -1595,6 +2299,52 @@ void run_driver_custom(ws_header * h, const ggml_compute_params * params, int M,
             eb_run_task(h, abi, psi, own, K, N, A, C, packed_w);
         }
     }
+}
+
+static void run_driver_pair_glu(ws_header * h, const ws_header * h1, const ggml_compute_params * params,
+        int M, int N, int K, const float * A, const float * pw0, const float * pw1, const pair_plan_t * pp) {
+    (void) params; (void) M; (void) K;
+    const int R = h->panel_rparts;
+    const int pnt = (int) pp->tasks.size();
+    const int ts0 = pp->tasks_s0;
+    auto run_task = [&](const eb_task_t & ut) {
+        eb_run_panel_task_pair_glu(h, h1, ut.abi, ut.r0, ut.rows, ut.b0, ut.nb, N, K, A, pw0, pw1);
+    };
+    auto run_half = [&](int half, int base_task, int n_tasks) {
+        if (n_tasks <= 0) return;
+        const int G = n_tasks / R;
+        for (;;) {
+            const int g = __atomic_fetch_add(&h->grp_ctr[half], 1, __ATOMIC_RELAXED);
+            if (g >= G) break;
+            const int base = base_task + g * R;
+            for (;;) {
+                const int j = __atomic_fetch_add(&h->grp_next[base / R], 1, __ATOMIC_RELAXED);
+                if (j >= R) break;
+                run_task(pp->tasks[base + j]);
+            }
+        }
+        for (int g = 0; g < G; ++g) {
+            const int gi = (base_task / R) + g;
+            if (__atomic_load_n(&h->grp_next[gi], __ATOMIC_RELAXED) >= R) continue;
+            const int base = base_task + g * R;
+            for (;;) {
+                const int j = __atomic_fetch_add(&h->grp_next[gi], 1, __ATOMIC_RELAXED);
+                if (j >= R) break;
+                run_task(pp->tasks[base + j]);
+            }
+        }
+    };
+    if (h->n_w_copies == 2 && ts0 > 0 && ts0 < pnt) {
+        const int n0 = ts0;
+        const int n1 = pnt - ts0;
+        const bool s1 = current_numa_node() == 1;
+        const int own_half = s1 ? 1 : 0;
+        const int oth_half = 1 - own_half;
+        run_half(own_half, own_half == 0 ? 0 : n0, own_half == 0 ? n0 : n1);
+        run_half(oth_half, oth_half == 0 ? 0 : n0, oth_half == 0 ? n0 : n1);
+        return;
+    }
+    run_half(0, 0, pnt);
 }
 
 #endif // GGML_EXACT_BLAS_CUSTOM_SGEMM
@@ -1612,8 +2362,18 @@ void run_driver(ws_header * h, const ggml_compute_params * params, int M, int N,
 }
 
 // Packs the f32 weights (N x K) into `pbuf` with OpenBLAS's incopy, one task per (K chunk, ablock). Every thread of the team calls it.
+static inline size_t eb_packed_floats(const ws_header * h, long N, long K) {
+    size_t extra = 0;
+    if (h->custom_ok && (N & 7) == 0) {
+        for (int i = 0; i < h->nchunks; ++i) extra += (size_t) eb_chunk_pad(h->chunk_l[i]);
+        extra *= (size_t) (N / 8);
+    }
+    return (size_t) N * (size_t) K + extra;
+}
+
 void pack_weight_tasks(ws_header * h, float * w, float * pbuf, float * pbuf2, int N, int K) {
     const int total_tasks = h->nchunks * h->nablocks;
+    const bool pad = h->custom_ok && (N & 7) == 0;
     int task;
     while (next_task(&h->wpack_ctr, total_tasks, task)) {
         const int ci = task / h->nablocks;
@@ -1621,11 +2381,28 @@ void pack_weight_tasks(ws_header * h, float * w, float * pbuf, float * pbuf2, in
         const long min_l = h->chunk_l[ci];
         const long ls = h->chunk_pl[ci];
         const ablock_t * ab = &h->ablocks[abi];
-        const size_t dst_off = (size_t) ls * (size_t) N + (size_t) min_l * (size_t) ab->prefix_cols;
-        float * src = w + (size_t) ls + (size_t) ab->is * (size_t) K;
-        g_lib.incopy(min_l, ab->width, src, K, pbuf + dst_off);
-        if (pbuf2) {
-            g_lib.incopy(min_l, ab->width, src, K, pbuf2 + dst_off);
+        if (!pad) {
+            const size_t dst_off = (size_t) ls * (size_t) N + (size_t) min_l * (size_t) ab->prefix_cols;
+            float * src = w + (size_t) ls + (size_t) ab->is * (size_t) K;
+            g_lib.incopy(min_l, ab->width, src, K, pbuf + dst_off);
+            if (pbuf2) {
+                g_lib.incopy(min_l, ab->width, src, K, pbuf2 + dst_off);
+            }
+        } else {
+            long pad_off = 0;
+            for (int i = 0; i < ci; ++i) pad_off += eb_chunk_pad(h->chunk_l[i]);
+            const long wstride = eb_wstride(min_l);
+            const size_t base = (size_t) ls * (size_t) N + (size_t) pad_off * (size_t) (N / 8)
+                              + (size_t) (ab->prefix_cols / 8) * (size_t) wstride;
+            const int nblk = (int) (ab->width / 8);
+            for (int b = 0; b < nblk; ++b) {
+                float * src = w + (size_t) ls + (size_t) (ab->is + (long) b * 8) * (size_t) K;
+                const size_t dst_off = base + (size_t) b * (size_t) wstride;
+                g_lib.incopy(min_l, 8, src, K, pbuf + dst_off);
+                if (pbuf2) {
+                    g_lib.incopy(min_l, 8, src, K, pbuf2 + dst_off);
+                }
+            }
         }
     }
 }
@@ -1674,10 +2451,14 @@ std::mutex      g_verify_mutex;
 // Returns the number of differing result elements, or -1 when the comparison could not be run.
 long verify_replica(int nt) {
     // 20 tokens per thread plus one: the thread partitions of the known OpenBLAS variants (partition widths rounded to 1, 8 or 16) differ for it.
-    // 128 tokens additionally exercises the uniform-row custom executor used by real short-sequence batches.
-    const int shapes[] = { 20 * nt + 1, 128 };
-    const int N = 1024;
-    const int K = 1024;
+    // 128 tokens additionally exercises the uniform-row custom executor used by real short-sequence batches;
+    // 64x768x128 is the mean-pooling projection shape that runs the transient-weight path in Gemma.
+    struct verify_shape { int M, N, K; };
+    const verify_shape shapes[] = {
+        { 20 * nt + 1, 1024, 1024 },
+        { 128,         1024, 1024 },
+        { 64,           768,  128 },
+    };
 
     std::vector<unsigned char> hmem(sizeof(ws_header));
     ws_header * h = (ws_header *) hmem.data();
@@ -1688,23 +2469,25 @@ long verify_replica(int nt) {
         return -1;
     };
 
-    const int nchunks = fill_chunks(K, h->chunk_l, h->chunk_pl);
-    if (nchunks <= 0) return give_up();
-    h->nchunks = nchunks;
-
     long total_differ = 0;
     double total_ms = 0.0;
-    for (int si = 0; si < 2; ++si) {
-        const int M = shapes[si];
+    for (int si = 0; si < (int) (sizeof(shapes) / sizeof(shapes[0])); ++si) {
+        const int M = shapes[si].M;
+        const int N = shapes[si].N;
+        const int K = shapes[si].K;
+        const int nchunks = fill_chunks(K, h->chunk_l, h->chunk_pl);
+        if (nchunks <= 0) return give_up();
+        h->nchunks = nchunks;
         if (!prepare_driver(h, M, N, nt, nt)) return give_up();
 
         const size_t n_w = (size_t) N * (size_t) K;
+        const size_t n_packed = eb_packed_floats(h, N, K);
         const size_t n_a = (size_t) M * (size_t) K;
         const size_t n_c = (size_t) M * (size_t) N;
         const size_t n_b = max_group_floats(h->chunk_l, nchunks, (size_t) M);
 
         float * w      = alloc_f32(n_w);
-        float * packed = alloc_f32(n_w);
+        float * packed = alloc_f32(n_packed);
         float * a      = alloc_f32(n_a);
         float * c_rep  = alloc_f32(n_c);
         float * c_ref  = alloc_f32(n_c);
@@ -1871,14 +2654,101 @@ size_t ggml_cpu_exact_blas_workspace_size(const struct ggml_tensor * dst) {
     const int K = (int) dst->src[0]->ne[0];
     long chunk_l[MAX_CHUNKS], chunk_pl[MAX_CHUNKS];
     const int nchunks = fill_chunks(K, chunk_l, chunk_pl);
-    if (nchunks < 0) return sizeof(ws_header) + 128;
-    return sizeof(ws_header) + 128 + max_group_floats(chunk_l, nchunks, M) * sizeof(float) + 64;
+    const size_t hdrs = 3 * (sizeof(ws_header) + 128);
+    if (nchunks < 0) return hdrs;
+    return hdrs + max_group_floats(chunk_l, nchunks, M) * sizeof(float) + 64;
 #else
     return 0;
 #endif
 }
 
-static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct ggml_tensor * dst, struct ggml_tensor * glu) {
+
+// Fast-path setup for a plain (no epilogue) model weight matmul that shares src1 with other
+// matmuls. Returns true only when every mutating step is unnecessary and the packed weight is
+// already cached, so several such nodes can be driven from one setup barrier.
+static bool eb_setup_plain_fast(const ggml_compute_params * params, ggml_tensor * dst, ggml_tensor * epi, ws_header * h) {
+#ifdef GGML_CPU_EXACT_BLAS
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    const int M = (int) src1->ne[1];
+    const int N = (int) dst->ne[0];
+    const int K = (int) src0->ne[0];
+    const int team = params->nth;
+    const int logical = params->nth_logical > 0 ? params->nth_logical : team;
+    const bool small_product = (double) M * (double) N * (double) K <= SMP_THRESHOLD_MIN * GEMM_MULTITHREAD_THRESHOLD;
+    if (small_product || !is_weight_leaf(src0) || !replica_verified(logical)) return false;
+    long cl[MAX_CHUNKS], cp[MAX_CHUNKS];
+    const int nchunks = fill_chunks(K, cl, cp);
+    if (nchunks <= 0) return false;
+    bool plan_ok = false;
+    if (plan_cache_get(M, N, K, logical, team, h)) {
+        plan_ok = true;
+    } else {
+        h->nchunks = nchunks;
+        memcpy(h->chunk_l, cl, sizeof(long) * (size_t) nchunks);
+        memcpy(h->chunk_pl, cp, sizeof(long) * (size_t) nchunks);
+        if (prepare_driver(h, M, N, logical, team)) {
+            plan_cache_put(M, N, K, logical, team, h);
+            plan_ok = true;
+        }
+    }
+    if (!plan_ok) return false;
+    h->nchunks = nchunks;
+    packed_weight_views pv;
+    if (!lookup_packed_weight(src0, logical, pv)) return false;
+    if (!h->custom_ok || !h->uniform_ok || !h->panel_ok || h->panel_rparts <= 1) return false;
+    h->pack_ctr = 0; h->comp_ctr = 0; h->comp_ctr_s1 = 0; h->wpack_ctr = 0;
+    h->w_need_convert = 0; h->w_need_pack = 0;
+    h->weight_f32 = nullptr; h->act_f32 = (float *) src1->data; h->out_f32 = (float *) dst->data;
+    h->packed_w = pv.ptr[0]; h->packed_w_hi = pv.ncopies > 1 ? pv.ptr[1] : nullptr;
+    h->packed_w_mapped = 0; h->packed_w_hi_mapped = 0; h->n_w_copies = pv.ncopies;
+    h->act_packed = nullptr; h->act_full_layout = 0; h->act_prepacked = 0;
+    h->supported = 1;
+    h->glu_req = 0; h->glu_active = 0; h->glu_op = 0; h->glu_swapped = 0; h->glu_x_current = 0;
+    h->glu_out = nullptr; h->glu_gate = nullptr; h->glu_tensor = nullptr;
+    h->add_req = 0; h->add_active = 0; h->add_direct = 0; h->add_delta = 0;
+    h->add_out = nullptr; h->add_other = nullptr; h->add_tensor = nullptr;
+    h->gelu_req = 0; h->gelu_active = 0; h->gelu_out = nullptr; h->gelu_gate = nullptr;
+    h->gelu_tensor = nullptr; h->gelu_mul_tensor = nullptr;
+    h->temp_nonleaf = 0;
+    h->pair_enabled = 0; h->pair_cur = nullptr;
+    h->scale_req = 0; h->scale_active = 0; h->scale_factor = 1.0f;
+    h->scale_out = nullptr; h->scale_tensor = nullptr;
+    if (epi != nullptr) {
+        if (epi->op == GGML_OP_GLU) {
+            h->glu_req = 1;
+            const ggml_tensor * s0 = epi->src[0];
+            const ggml_tensor * s1 = epi->src[1];
+            const bool xcur = (s0 == dst);
+            const ggml_tensor * other = xcur ? s1 : s0;
+            h->glu_x_current = xcur ? 1 : 0;
+            h->glu_gate = (const float *) other->data;
+            h->glu_out = (float *) epi->data;
+            h->glu_op = (int) ggml_get_glu_op(epi);
+            h->glu_swapped = ggml_get_op_params_i32(epi, 1);
+            h->glu_tensor = epi;
+            if (h->custom_ok) h->glu_active = 1;
+        } else {
+            return false;
+        }
+    }
+    const int G = h->uniform_ntasks / h->panel_rparts;
+    if (G <= 0 || G > 1024) return false;
+    memset(h->grp_next, 0, sizeof(int) * (size_t) G);
+    h->grp_ctr[0] = 0;
+    h->grp_ctr[1] = 0;
+    return true;
+#else
+    GGML_UNUSED(params); GGML_UNUSED(dst); GGML_UNUSED(epi); GGML_UNUSED(h);
+    return false;
+#endif
+}
+
+static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct ggml_tensor * dst, struct ggml_tensor * glu, struct ggml_tensor * glu2) {
 #ifdef GGML_CPU_EXACT_BLAS
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -1890,8 +2760,8 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
     const int logical = params->nth_logical > 0 ? params->nth_logical : team;
     const int ith = params->ith;
 
-    ws_header * h = (ws_header *) align64(params->wdata);
-    float * bbuf = (float *) align64((uint8_t *) h + sizeof(ws_header));
+    ws_header * h = eb_header_at(params->wdata, 0);
+    float * bbuf = eb_bbuf_after_headers(params->wdata);
 
     // Multi-plane / broadcast matmuls: reproduce the BLAS backend's per-plane
     // conversion and cblas_sgemm loop bit-for-bit.
@@ -1966,6 +2836,7 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
         h->wpack_ctr = 0;
         h->w_need_convert = 0;
         h->w_need_pack = 0;
+        h->temp_nonleaf = 0;
         h->weight_f32 = nullptr;
         h->act_f32 = nullptr;
         h->out_f32 = nullptr;
@@ -1985,6 +2856,19 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
         h->glu_active = 0;
         h->add_req = 0;
         h->add_active = 0;
+        h->add_direct = 0;
+        h->add_delta = 0;
+        h->gelu_req = 0;
+        h->gelu_active = 0;
+        h->gelu_out = nullptr;
+        h->gelu_gate = nullptr;
+        h->gelu_tensor = nullptr;
+        h->gelu_mul_tensor = nullptr;
+        h->scale_req = 0;
+        h->scale_active = 0;
+        h->scale_factor = 1.0f;
+        h->scale_out = nullptr;
+        h->scale_tensor = nullptr;
 
         const bool weight_leaf = is_weight_leaf(src0);
         float * w = nullptr;
@@ -1994,8 +2878,13 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
         // Small products never reach OpenBLAS's multi-thread driver: the plain cblas_sgemm fallback reproduces them.
         const bool small_product = (double) M * (double) N * (double) K <= SMP_THRESHOLD_MIN * GEMM_MULTITHREAD_THRESHOLD;
         bool plan_ok = false;
+        // Non-leaf contiguous f32 matrices (mean pooling projection) can run the
+        // replicated driver too by packing into a transient buffer each call; this
+        // keeps OpenBLAS's own thread pool asleep.
+        const bool temp_nonleaf_ok = !weight_leaf && src0->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(src0) && src0->nb[0] == sizeof(float);
         // A cached packed copy makes any f32 conversion of this call unnecessary.
-        if (weight_leaf && fast_ok && !small_product) {
+        if ((weight_leaf || temp_nonleaf_ok) && fast_ok && !small_product) {
             long cl[MAX_CHUNKS], cp[MAX_CHUNKS];
             const int nchunks = fill_chunks(K, cl, cp);
             if (nchunks > 0) {
@@ -2011,7 +2900,7 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
                     }
                 }
             }
-            if (plan_ok) {
+            if (plan_ok && weight_leaf) {
                 h->nchunks = nchunks;
                 packed_weight_views pv;
                 if (lookup_packed_weight(src0, logical, pv)) {
@@ -2020,6 +2909,20 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
                     h->n_w_copies = pv.ncopies;
                     h->supported = 1;
                 }
+            } else if (plan_ok && temp_nonleaf_ok) {
+                h->nchunks = nchunks;
+                // Thread 0's thread_local vector backs the transient packing; all team
+                // threads write it during pack_weight_tasks before the barrier.
+                t_temp_packed.resize(eb_packed_floats(h, N, K));
+                h->packed_w = t_temp_packed.data();
+                h->packed_w_hi = nullptr;
+                h->packed_w_mapped = 0;
+                h->packed_w_hi_mapped = 0;
+                h->n_w_copies = 1;
+                h->w_need_pack = 1;
+                h->temp_nonleaf = 1;
+                h->supported = 1;
+                w = (float *) src0->data;
             }
         }
 
@@ -2047,7 +2950,7 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
             // The replicated driver is prepared above: pack the weights for it as soon as their f32 form exists.
             // Without a valid plan h->pieces/ablocks/nablocks may be stale from an earlier call, so packing needs plan_ok.
             if (w && plan_ok && weight_leaf && fast_ok && h->nchunks > 0) {
-                const size_t n_w = (size_t) N * (size_t) K;
+                const size_t n_w = eb_packed_floats(h, N, K);
                 float * pb0 = nullptr;
                 float * pb1 = nullptr;
                 size_t map0 = 0, map1 = 0;
@@ -2126,7 +3029,7 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
             h->glu_op = (int) ggml_get_glu_op(glu);
             h->glu_swapped = ggml_get_op_params_i32(glu, 1);
             h->glu_tensor = glu;
-            if (h->supported && h->custom_ok && h->uniform_ok) h->glu_active = 1;
+            if (h->supported && h->custom_ok) h->glu_active = 1;
         } else if (glu && glu->op == GGML_OP_ADD) {
             h->add_req = 1;
             const struct ggml_tensor * s0 = glu->src[0];
@@ -2135,7 +3038,50 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
             h->add_other = (const float *) other->data;
             h->add_out = (float *) glu->data;
             h->add_tensor = glu;
-            if (h->supported && h->custom_ok && h->uniform_ok) h->add_active = 1;
+            if (h->supported && h->custom_ok) {
+                h->add_active = 1;
+                if (glu->type == GGML_TYPE_F32 && other != nullptr && other->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(glu) && ggml_is_contiguous(other) &&
+                        ggml_are_same_shape(glu, dst) && ggml_are_same_shape(other, glu) &&
+                        other->data != nullptr && glu->data != nullptr) {
+                    h->add_direct = 1;
+                    h->add_delta = (long) ((const char *) h->add_other - (const char *) h->add_out);
+                }
+            }
+        } else if (glu && glu->op == GGML_OP_UNARY) {
+            h->gelu_req = 1;
+            h->gelu_out = (float *) glu->data;
+            h->gelu_tensor = glu;
+            if (glu2 && glu2->op == GGML_OP_MUL) {
+                const struct ggml_tensor * s0 = glu2->src[0];
+                const struct ggml_tensor * s1 = glu2->src[1];
+                const struct ggml_tensor * other = (s0 == glu) ? s1 : s0;
+                if ((s0 == glu || s1 == glu) && other != nullptr) {
+                    h->gelu_out = (float *) glu2->data;
+                    h->gelu_gate = (const float *) other->data;
+                    h->gelu_mul_tensor = glu2;
+                }
+            }
+            if (h->supported && h->custom_ok) h->gelu_active = 1;
+        } else if (glu && glu->op == GGML_OP_SCALE) {
+            h->scale_req = 1;
+            h->scale_tensor = glu;
+            h->scale_out = (float *) glu->data;
+            float sc = 0.0f, sb = 0.0f;
+            memcpy(&sc, glu->op_params, sizeof(float));
+            memcpy(&sb, (const float *) glu->op_params + 1, sizeof(float));
+            h->scale_factor = sc;
+            if (sb == 0.0f && h->supported && h->custom_ok &&
+                glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) &&
+                ggml_are_same_shape(glu, dst) && glu->src[0] == dst) {
+                h->scale_active = 1;
+            }
+        }
+        if (h->supported && h->uniform_ok && h->panel_ok && h->panel_rparts > 0) {
+            const int G = h->uniform_ntasks / h->panel_rparts;
+            memset(h->grp_next, 0, sizeof(int) * (size_t) G);
+            h->grp_ctr[0] = 0;
+            h->grp_ctr[1] = 0;
         }
         h->weight_f32 = w;
         h->act_f32 = (float *) src1->data;
@@ -2176,8 +3122,10 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
         pack_weight_tasks(h, w, h->packed_w, h->packed_w_hi, N, K);
         ggml_barrier_spin(params->threadpool);
         if (ith == 0) {
-            publish_packed_weight(src0, logical, h->n_w_copies, h->packed_w, h->packed_w_mapped,
-                                  h->packed_w_hi, h->packed_w_hi_mapped);
+            if (!h->temp_nonleaf) {
+                publish_packed_weight(src0, logical, h->n_w_copies, h->packed_w, h->packed_w_mapped,
+                                      h->packed_w_hi, h->packed_w_hi_mapped);
+            }
             if (wbuf) {
                 // Never published and no thread reads it any more: the packed copy takes its place.
                 free_f32(wbuf);
@@ -2208,12 +3156,27 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
         ggml_barrier(params->threadpool);
     }
 
-    if ((h->glu_req && !h->glu_active) || (h->add_req && !h->add_active)) {
+    if ((h->glu_req && !h->glu_active) || (h->add_req && !h->add_active) || (h->gelu_req && !h->gelu_active) || (h->scale_req && !h->scale_active)) {
         ggml_barrier_spin(params->threadpool);
         const long nr = dst->ne[1];
         const long nc = dst->ne[0];
         const float * up = (const float *) dst->data;
-        if (h->add_req) {
+        if (h->scale_req) {
+            float * out = h->scale_out;
+            const float sf = h->scale_factor;
+            for (long r = ith; r < nr; r += team) {
+                const float * upr = up + r * nc;
+                float * o = out + r * nc;
+                long c = 0;
+#if defined(__AVX2__)
+                const __m256 vsf = _mm256_set1_ps(sf);
+                for (; c + 8 <= nc; c += 8) {
+                    _mm256_storeu_ps(o + c, _mm256_mul_ps(_mm256_loadu_ps(upr + c), vsf));
+                }
+#endif
+                for (; c < nc; ++c) o[c] = upr[c] * sf;
+            }
+        } else if (h->add_req) {
             const struct ggml_tensor * a = h->add_tensor;
             const struct ggml_tensor * s0 = a->src[0];
             const struct ggml_tensor * s1 = a->src[1];
@@ -2231,7 +3194,7 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
 #endif
                 for (; c < nc; ++c) o[c] = upr[c] + oth[c];
             }
-        } else {
+        } else if (h->glu_req) {
             const struct ggml_tensor * g = h->glu_tensor;
             const struct ggml_tensor * s0 = g->src[0];
             const struct ggml_tensor * s1 = g->src[1];
@@ -2242,6 +3205,24 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
                 const float * xp = xcur ? up + r * nc : other + r * nc;
                 const float * gp = xcur ? other + r * nc : up + r * nc;
                 ggml_cpu_glu_row_f32(h->glu_op, h->glu_swapped, (int) nc, out + r * nc, xp, gp);
+            }
+        } else {
+            const struct ggml_tensor * g = h->gelu_tensor;
+            const struct ggml_tensor * mt = h->gelu_mul_tensor;
+            float * out = (float *) ((mt ? mt : g)->data);
+            for (long r = ith; r < nr; r += team) {
+                ggml_cpu_gelu_row_f32((int) nc, out + r * nc, up + r * nc);
+                if (h->gelu_gate) {
+                    const float * gp = h->gelu_gate + r * nc;
+                    float * o = out + r * nc;
+                    int c = 0;
+#if defined(__AVX2__)
+                    for (; c + 8 <= nc; c += 8) {
+                        _mm256_storeu_ps(o + c, _mm256_mul_ps(_mm256_loadu_ps(o + c), _mm256_loadu_ps(gp + c)));
+                    }
+#endif
+                    for (; c < nc; ++c) o[c] = o[c] * gp[c];
+                }
             }
         }
     }
@@ -2258,16 +3239,109 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
 }
 
 void ggml_cpu_exact_blas_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
-    exact_mul_mat_impl(params, dst, nullptr);
+    exact_mul_mat_impl(params, dst, nullptr, nullptr);
 }
 
 void ggml_cpu_exact_blas_mul_mat_epi(const struct ggml_compute_params * params, struct ggml_tensor * dst, struct ggml_tensor * epi) {
-    exact_mul_mat_impl(params, dst, epi);
+    exact_mul_mat_impl(params, dst, epi, nullptr);
+}
+
+void ggml_cpu_exact_blas_mul_mat_epi2(const struct ggml_compute_params * params, struct ggml_tensor * dst, struct ggml_tensor * epi, struct ggml_tensor * epi2) {
+    exact_mul_mat_impl(params, dst, epi, epi2);
+}
+
+int ggml_cpu_exact_blas_mul_mat_multi(const struct ggml_compute_params * params, struct ggml_tensor ** dsts,
+                                     struct ggml_tensor ** epis, unsigned wait_mask, int n) {
+#ifdef GGML_CPU_EXACT_BLAS
+    if (n <= 0 || n > 3) return 0;
+    ws_header * hs[3];
+    for (int i = 0; i < n; ++i) hs[i] = eb_header_at(params->wdata, i);
+    float * bbuf = eb_bbuf_after_headers(params->wdata);
+    g_inflight.fetch_add(1, std::memory_order_acq_rel);
+    if (params->ith == 0) {
+        bool ok = true;
+        for (int i = 0; i < n; ++i) {
+            if (!eb_setup_plain_fast(params, dsts[i], epis ? epis[i] : nullptr, hs[i])) { ok = false; break; }
+        }
+        hs[0]->multi_ok = ok ? 1 : 0;
+        hs[0]->pair_enabled = 0;
+        hs[0]->pair_cur = nullptr;
+        if (ok && n == 2 && (wait_mask & 2u) && hs[1]->glu_req && hs[1]->glu_active &&
+            !hs[0]->glu_req && !hs[0]->add_req && !hs[1]->add_req &&
+            !hs[0]->scale_req && !hs[1]->scale_req && !hs[0]->gelu_req && !hs[1]->gelu_req &&
+            dsts[0]->src[1] == dsts[1]->src[1] && hs[0]->act_f32 == hs[1]->act_f32 &&
+            dsts[0]->ne[0] == dsts[1]->ne[0] && dsts[0]->ne[1] == dsts[1]->ne[1] &&
+            dsts[0]->src[0]->ne[0] == dsts[1]->src[0]->ne[0] &&
+            eb_pair_compatible(hs[0], hs[1])) {
+            const int M = (int) dsts[0]->src[1]->ne[1];
+            const int N = (int) dsts[0]->ne[0];
+            const int K = (int) dsts[0]->src[0]->ne[0];
+            const int logical = params->nth_logical > 0 ? params->nth_logical : params->nth;
+            pair_plan_t * pp = eb_get_pair_plan(hs[0], M, N, K, logical, params->nth);
+            if (pp) {
+                const int R = hs[0]->panel_rparts;
+                const int G = ((int) pp->tasks.size()) / R;
+                memset(hs[0]->grp_next, 0, sizeof(int) * (size_t) G);
+                hs[0]->grp_ctr[0] = 0;
+                hs[0]->grp_ctr[1] = 0;
+                hs[0]->pair_enabled = 1;
+                hs[0]->pair_cur = pp;
+            }
+        }
+    }
+    ggml_barrier_spin(params->threadpool);
+    if (hs[0]->multi_ok) {
+        if (n == 2 && hs[0]->pair_enabled && hs[0]->pair_cur) {
+            ws_header * h0 = hs[0];
+            ws_header * h1 = hs[1];
+            const ggml_tensor * src0 = dsts[0]->src[0];
+            const ggml_tensor * src1 = dsts[0]->src[1];
+            const int M = (int) src1->ne[1];
+            const int N = (int) dsts[0]->ne[0];
+            const int K = (int) src0->ne[0];
+            const float * pw0 = h0->packed_w;
+            const float * pw1 = h1->packed_w;
+            if (current_numa_node() == 1) {
+                if (h0->n_w_copies == 2) pw0 = h0->packed_w_hi;
+                if (h1->n_w_copies == 2) pw1 = h1->packed_w_hi;
+            }
+            run_driver_pair_glu(h0, h1, params, M, N, K, h0->act_f32, pw0, pw1, h0->pair_cur);
+        } else {
+        for (int i = 0; i < n; ++i) {
+            if (i > 0 && (wait_mask & (1u << i))) ggml_barrier_spin(params->threadpool);
+            ggml_tensor * dst = dsts[i];
+            const ggml_tensor * src0 = dst->src[0];
+            const ggml_tensor * src1 = dst->src[1];
+            const int M = (int) src1->ne[1];
+            const int N = (int) dst->ne[0];
+            const int K = (int) src0->ne[0];
+            ws_header * h = hs[i];
+            float * packed_w = h->packed_w;
+            if (h->n_w_copies == 2 && current_numa_node() == 1) packed_w = h->packed_w_hi;
+            run_driver(h, params, M, N, K, h->act_f32, h->out_f32, packed_w, bbuf, nullptr, false, false);
+        }
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            exact_mul_mat_impl(params, dsts[i], epis ? epis[i] : nullptr, nullptr);
+            if (i + 1 < n) ggml_barrier_spin(params->threadpool);
+        }
+    }
+    if (g_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        free_retired_if_idle();
+    }
+    return n;
+#else
+    GGML_UNUSED(params); GGML_UNUSED(dsts); GGML_UNUSED(epis); GGML_UNUSED(wait_mask); GGML_UNUSED(n);
+    return 0;
+#endif
 }
 
 void ggml_cpu_exact_blas_epoch_advance(void) {
     g_graph_epoch.fetch_add(1, std::memory_order_relaxed);
 }
+
+
 
 void ggml_cpu_exact_blas_invalidate_activation_cache(void) {
 #ifdef GGML_CPU_EXACT_BLAS
