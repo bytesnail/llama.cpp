@@ -1,8 +1,6 @@
 // Regression test for the ggml-cpu bit-exact OpenBLAS mul_mat path.
 //
-// Compares the exact path with cblas_sgemm from OpenBLAS bit for bit: replica shapes, small-product and
-// multi-plane fallbacks, shared activation cache, weight caches dropped after a backend is freed or on request,
-// and graph inputs / parameters that are rewritten in place. Also checks that flash attention on the tiled
+// Compares the exact path with cblas_sgemm from OpenBLAS bit for bit: replica shapes, small-product and multi-plane fallbacks, shared activation cache, weight caches dropped after a backend is freed or on request, and graph inputs / parameters that are rewritten in place. Also checks that flash attention on the tiled
 // CPU path gives the same bits for every thread count (that part needs no OpenBLAS and runs everywhere).
 // The OpenBLAS comparisons are skipped (exit 0) when the exact path is unavailable (no OpenBLAS 0.3.25 Haswell runtime).
 //
@@ -316,10 +314,7 @@ static bool run_inplace_weight_case(ggml_backend_t backend, int flags, bool drop
     return ok;
 }
 
-// Flash attention on the tiled CPU path (prefill sizes): every query row accumulates its K/V range on its own, so the
-// result must be identical for every thread count. The causal mask takes the mask-interval fast path of the CPU backend,
-// the sparse mask with finite values takes the generic one. n_kv = 1024 (a multiple of the 64-row KV tile) additionally
-// enables the head-shared prepacked path for multi-thread runs; n_kv = 1000 exercises a padded mask.
+// Flash attention on the tiled CPU path (prefill sizes): every query row accumulates its K/V range on its own, so the result must be identical for every thread count. The causal mask takes the mask-interval fast path of the CPU backend, the sparse mask with finite values takes the generic one. n_kv = 1024 (a multiple of the 64-row KV tile) additionally enables the head-shared prepacked path for multi-thread runs; n_kv = 1000 exercises a padded mask.
 static bool run_flash_attn_case(int nthreads, std::mt19937 & rng, int64_t n_kv) {
     const int64_t n_q = 200, DK = 128, DV = 128, n_head = 4, n_head_kv = 2;
     const int64_t n_kv_pad = (n_kv + 63) / 64 * 64; // llama.cpp pads the mask rows like this
@@ -429,8 +424,7 @@ int main(int argc, char ** argv) {
 
     printf("exact BLAS path: n_threads=%d\n", nthreads);
 
-    // A fresh backend per case: the ggml context of every case reuses the same memory, and a freed backend drops the
-    // weight caches (without that, the next case would serve weights cached for the previous one).
+    // A fresh backend per case: the ggml context of every case reuses the same memory, and a freed backend drops the weight caches (without that, the next case would serve weights cached for the previous one).
     auto run_fresh = [&](const CaseMM & c, bool shared_x = false) {
         ggml_backend_t b = ggml_backend_cpu_init();
         ggml_backend_cpu_set_n_threads(b, nthreads);
@@ -449,8 +443,7 @@ int main(int argc, char ** argv) {
     run_fresh({ 321, 1024, 1024, GGML_TYPE_F32, 1, 1 });  // token count that no thread partition width divides
     run_fresh({ 330, 1024, 1024, GGML_TYPE_Q8_0, 1, 1 });
 
-    // With one thread every mul_mat takes the cblas_sgemm fallback (the replica needs at least two partitions). With more threads the
-    // first replica-shaped mul_mat compares the replica with cblas_sgemm for that thread count and reports it in the log.
+    // With one thread every mul_mat takes the cblas_sgemm fallback (the replica needs at least two partitions). With more threads the first replica-shaped mul_mat compares the replica with cblas_sgemm for that thread count and reports it in the log.
     if (nthreads >= 2) {
         const std::string expected = "verified bit-exact for " + std::to_string(nthreads) + " threads";
         const bool verified = g_log_text.find(expected) != std::string::npos;

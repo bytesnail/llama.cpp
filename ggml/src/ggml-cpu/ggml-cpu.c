@@ -598,8 +598,7 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
-// Lightweight atomic barrier that never sleeps (spins, then yields on Linux). The exact BLAS path calls it directly on every build for its
-// short, frequent barriers; everything else keeps ggml_barrier so OpenMP waiters can sleep. Without OpenMP ggml_barrier is this barrier as well.
+// Lightweight atomic barrier that never sleeps (spins, then yields on Linux). The exact BLAS path calls it directly on every build for its short, frequent barriers; everything else keeps ggml_barrier so OpenMP waiters can sleep. Without OpenMP ggml_barrier is this barrier as well.
 #if defined(_MSC_VER)
 static __declspec(thread) int g_ggml_spin_ith = -1;
 #else
@@ -3017,9 +3016,7 @@ bool ggml_threadpool_has_cpumask(struct ggml_threadpool * tp) {
 }
 
 #if defined(__linux__) && defined(GGML_USE_OPENMP)
-// Bind OpenMP workers to distinct physical cores when the user has not asked
-// for a specific placement. Keeps both SMT siblings in the mask so the kernel
-// can move a worker within its core, matching OMP_PLACES=cores semantics.
+// Bind OpenMP workers to distinct physical cores when the user has not asked for a specific placement. Keeps both SMT siblings in the mask so the kernel can move a worker within its core, matching OMP_PLACES=cores semantics.
 static pthread_once_t ggml_autobind_once = PTHREAD_ONCE_INIT;
 static cpu_set_t    ggml_autobind_cores[256];
 static int          ggml_autobind_ncores = 0;
@@ -3421,7 +3418,7 @@ struct ggml_cplan ggml_graph_plan(
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
                         size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV + CACHE_LINE_SIZE/sizeof(float)));
 
                         cur += MAX(prefill, decode);
                     } break;
@@ -3489,6 +3486,8 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+static bool ggml_eb_tensor_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b);
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3516,9 +3515,12 @@ static int ggml_cpu_try_fuse_ops(
             const int sub_idxs_s[2] = { node_n, node_n + 1 };
             const enum ggml_op sub_ops_s[2] = { GGML_OP_MUL_MAT, GGML_OP_SCALE };
             const int sub_outs_s[1] = { node_n + 1 };
-            if (epi->type == GGML_TYPE_F32 && ggml_is_contiguous(epi) && ggml_is_contiguous(node) &&
+            float sb = 0.0f;
+            memcpy(&sb, (const float *) epi->op_params + 1, sizeof(float));
+            if (sb == 0.0f && epi->type == GGML_TYPE_F32 && ggml_is_contiguous(epi) && ggml_is_contiguous(node) &&
                     epi->src[0] == node && epi->ne[2] == 1 && epi->ne[3] == 1 &&
                     ggml_are_same_shape(epi, node) &&
+                    !ggml_eb_tensor_overlap(epi, node->src[1]) && !ggml_eb_tensor_overlap(epi, node->src[0]) &&
                     ggml_can_fuse_subgraph_ext(cgraph, sub_idxs_s, 2, sub_ops_s, sub_outs_s, 1)) {
                 ggml_cpu_exact_blas_mul_mat_epi(params, node, epi);
                 return 1;
@@ -3541,33 +3543,36 @@ static int ggml_cpu_try_fuse_ops(
                     break;
                 }
                 if (mul_idx >= 0) {
-                    const struct ggml_tensor * mul_node = cgraph->nodes[mul_idx];
+                    struct ggml_tensor * mul_node = cgraph->nodes[mul_idx];
                     const struct ggml_tensor * s0 = mul_node->src[0];
                     const struct ggml_tensor * s1 = mul_node->src[1];
                     const struct ggml_tensor * other = (s0 == epi) ? s1 : s0;
                     const int sub_idxs3[3] = { node_n, node_n + 1, mul_idx };
                     const enum ggml_op sub_ops3[3] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL };
                     const int sub_outs3[1] = { mul_idx };
-                    if ((s0 == epi || s1 == epi) && s0 != s1 && other != NULL &&
+                    if ((s0 == epi || s1 == epi) && s0 != s1 && other != NULL && other != node &&
                             other->type == GGML_TYPE_F32 && ggml_is_contiguous(other) &&
                             other->ne[2] == 1 && other->ne[3] == 1 &&
                             ggml_are_same_shape(other, epi) &&
                             mul_node->type == GGML_TYPE_F32 && ggml_is_contiguous(mul_node) &&
                             ggml_are_same_shape(mul_node, epi) &&
+                            !ggml_eb_tensor_overlap(mul_node, node->src[1]) &&
+                            !ggml_eb_tensor_overlap(mul_node, node->src[0]) &&
+                            !ggml_eb_tensor_overlap(mul_node, other) &&
                             ggml_can_fuse_subgraph_ext(cgraph, sub_idxs3, 3, sub_ops3, sub_outs3, 1)) {
-                        ggml_cpu_exact_blas_mul_mat_epi2(params, node, epi, (struct ggml_tensor *) mul_node);
+                        ggml_cpu_exact_blas_mul_mat_epi2(params, node, epi, mul_node);
                         return mul_idx - node_n;
                     }
                 }
-                if (ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 2, sub_ops, sub_outs, 1)) {
+                if (!ggml_eb_tensor_overlap(epi, node->src[1]) && !ggml_eb_tensor_overlap(epi, node->src[0]) &&
+                        ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 2, sub_ops, sub_outs, 1)) {
                     ggml_cpu_exact_blas_mul_mat_epi(params, node, epi);
                     return 1;
                 }
             }
         }
         if (is_glu || is_add) {
-            // The fused kernel writes only the epilogue output, so the mul_mat output must not be
-            // read anywhere else: the subgraph check covers its use count and OUTPUT flag, and the
+            // The fused kernel writes only the epilogue output, so the mul_mat output must not be read anywhere else: the subgraph check covers its use count and OUTPUT flag, and the
             // COMPUTE flag of the epilogue.
             const int sub_idxs[2] = { node_n, node_n + 1 };
             const enum ggml_op sub_ops[2] = { GGML_OP_MUL_MAT, is_glu ? GGML_OP_GLU : GGML_OP_ADD };
@@ -3583,6 +3588,7 @@ static int ggml_cpu_try_fuse_ops(
                     other->ne[2] == 1 && other->ne[3] == 1 &&
                     ggml_are_same_shape(other, node) && ggml_are_same_shape(epi, node) &&
                     (!is_glu || gop == GGML_GLU_OP_SWIGLU || gop == GGML_GLU_OP_GEGLU) &&
+                    !ggml_eb_tensor_overlap(epi, node->src[1]) && !ggml_eb_tensor_overlap(epi, node->src[0]) &&
                     ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 2, sub_ops, sub_outs, 1)) {
                 ggml_cpu_exact_blas_mul_mat_epi(params, node, epi);
                 return 1;
@@ -3633,6 +3639,8 @@ static int ggml_cpu_try_fuse_ops(
             struct ggml_tensor * rope_node = cgraph->nodes[node_n + 2];
             const struct ggml_tensor * mul_w = (mul_node->src[0] == node) ? mul_node->src[1] : mul_node->src[0];
             const int rope_mode = ((const int32_t *) rope_node->op_params)[2];
+            const int32_t rope_n_dims = ((const int32_t *) rope_node->op_params)[1];
+            const int32_t rope_n_offs = ((const int32_t *) rope_node->op_params)[15];
             if ((mul_node->src[0] == node || mul_node->src[1] == node) &&
                 mul_node->src[0] != mul_node->src[1] &&
                 rope_node->src[0] == mul_node &&
@@ -3644,8 +3652,14 @@ static int ggml_cpu_try_fuse_ops(
                 mul_w->ne[0] == node->ne[0] &&
                 ggml_are_same_shape(node, mul_node) && ggml_are_same_shape(node, rope_node) &&
                 rope_node->src[1] != NULL && rope_node->src[1]->type == GGML_TYPE_I32 &&
-                (rope_node->src[2] == NULL || rope_node->src[2]->type == GGML_TYPE_F32) &&
-                (rope_mode == GGML_ROPE_TYPE_NORMAL || rope_mode == GGML_ROPE_TYPE_NEOX)) {
+                (rope_node->src[2] == NULL || (rope_node->src[2]->type == GGML_TYPE_F32 &&
+                    (int64_t) rope_node->src[2]->ne[0] * 2 >= (int64_t) node->ne[0] &&
+                    rope_node->src[2]->nb[0] == sizeof(float))) &&
+                rope_mode == GGML_ROPE_TYPE_NEOX &&
+                rope_n_dims > 0 && rope_n_dims <= node->ne[0] && rope_n_dims % 2 == 0 &&
+                rope_n_offs >= 0 && rope_n_offs % 2 == 0 &&
+                (int64_t) rope_n_offs + (int64_t) rope_n_dims <= (int64_t) node->ne[0] &&
+                rope_node->src[1]->nb[0] == sizeof(int32_t)) {
                 ggml_compute_forward_rms_norm_mul_rope_fused(params, node, mul_node, rope_node);
                 return 2;
             }
@@ -3729,16 +3743,23 @@ static int ggml_cpu_try_fuse_ops(
                 }
             }
             if (no_other) {
-                int uses_norm = 0, uses_mul = 0;
+                int pv_idx = -1;
+                int uses_norm = 0, uses_mul = 0, uses_pv = 0;
                 for (int ci = 0; ci < cgraph->n_nodes; ++ci) {
+                    if (ci > node_n + 1 && ci < cont_idx && cgraph->nodes[ci] == pv) pv_idx = ci;
                     const struct ggml_tensor * cn = cgraph->nodes[ci];
                     for (int si = 0; si < GGML_MAX_SRC; ++si) {
-                        if (cn->src[si] == node) uses_norm++;
+                        if (cn->src[si] == node)     uses_norm++;
                         if (cn->src[si] == mul_node) uses_mul++;
+                        if (cn->src[si] == pv)       uses_pv++;
                     }
                 }
-                // norm is consumed by mul_node; mul_node is consumed by the permute view node
-                if (uses_norm != 1 || uses_mul < 1) no_other = false;
+                // norm is consumed once by mul_node, which is consumed once by pv; pv is consumed once by cont_node
+                if (pv_idx < 0 || uses_norm != 1 || uses_mul != 1 || uses_pv != 1 ||
+                    (node->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                    (pv->flags   & GGML_TENSOR_FLAG_OUTPUT)) {
+                    no_other = false;
+                }
             }
             if (no_other) {
                 ggml_compute_forward_rms_norm_mul_permute12_fused(params, node, mul_node, cont_node);
@@ -3772,13 +3793,14 @@ static int ggml_cpu_try_fuse_ops(
 }
 
 
-// Multi-GEMM fusion: up to three plain mul_mat nodes that share one activation tensor can run
-// back-to-back in one cooperative exact-blas call (one setup barrier, one graph barrier, tails
-// overlapped). The later nodes are recorded as skipped when the graph loop reaches them. Their
-// outputs must not overlap any tensor used between the leader and their original position, since
-// the graph allocator may reuse buffers by lifetime.
+// Multi-GEMM fusion: up to three plain mul_mat nodes that share one activation tensor can run back-to-back in one cooperative exact-blas call (one setup barrier, one graph barrier, tails overlapped). The later nodes are recorded as skipped when the graph loop reaches them. Their outputs must not overlap any tensor used between the leader and their original position, since the graph allocator may reuse buffers by lifetime.
+#if defined(_MSC_VER)
+static __declspec(thread) int g_eb_skip_nodes[128];
+static __declspec(thread) int g_eb_skip_count = 0;
+#else
 static __thread int g_eb_skip_nodes[128];
 static __thread int g_eb_skip_count = 0;
+#endif
 
 static bool ggml_eb_skip_contains(int idx) {
     for (int i = 0; i < g_eb_skip_count; ++i) {
@@ -3832,20 +3854,29 @@ static bool ggml_eb_tensor_overlaps_any_node(const struct ggml_tensor * t, const
     return false;
 }
 
+// Returns true if any node in [n0, n1] writes output memory overlapping t.
+static bool ggml_eb_writes_overlap_range(const struct ggml_tensor * t, const struct ggml_cgraph * cgraph, int n0, int n1) {
+    for (int i = n0; i <= n1; ++i) {
+        const struct ggml_tensor * n = cgraph->nodes[i];
+        if (ggml_op_is_empty(n->op) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+        if (ggml_eb_tensor_overlap(n, t)) return true;
+    }
+    return false;
+}
+
 // A MUL_MAT node followed by a GLU epilogue that consumes two matmul outputs
-// (gate and up sharing one activation) can be grouped with the other producer
-// as long as the second matmul waits for the first.
+// (gate and up sharing one activation) can be grouped with the other producer as long as the second matmul waits for the first.
 static bool ggml_eb_glu_candidate(
         const struct ggml_cgraph * cgraph, int idx,
         const struct ggml_tensor * other_expected,
         struct ggml_tensor ** epi_out) {
     if (idx + 1 >= cgraph->n_nodes) return false;
-    const struct ggml_tensor * node = cgraph->nodes[idx];
+    struct ggml_tensor * node = cgraph->nodes[idx];
     if (node->op != GGML_OP_MUL_MAT || !ggml_cpu_exact_blas_eligible(node)) return false;
     if (node->ne[2] != 1 || node->ne[3] != 1 || node->src[0]->ne[2] != 1 || node->src[0]->ne[3] != 1 ||
         node->src[1]->ne[2] != 1 || node->src[1]->ne[3] != 1) return false;
     if (node->src[0]->src[0] != NULL) return false;
-    const struct ggml_tensor * epi = cgraph->nodes[idx + 1];
+    struct ggml_tensor * epi = cgraph->nodes[idx + 1];
     if (epi->op != GGML_OP_GLU) return false;
     const struct ggml_tensor * s0 = epi->src[0];
     const struct ggml_tensor * s1 = epi->src[1];
@@ -3865,7 +3896,7 @@ static bool ggml_eb_glu_candidate(
     const enum ggml_op sub_ops[2] = { GGML_OP_MUL_MAT, GGML_OP_GLU };
     const int sub_outs[1] = { idx + 1 };
     if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, 2, sub_ops, sub_outs, 1)) return false;
-    *epi_out = (struct ggml_tensor *) epi;
+    *epi_out = epi;
     return true;
 }
 
@@ -3944,12 +3975,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 bool is_glu = false;
                 if (!is_plain) {
                     for (int q = 0; q < mcount && !is_glu; ++q) {
+                        // pair_glu only writes the GLU output, never mdsts[0]: only pair the leader in when its sole consumer is this GLU node (otherwise mdsts[0] would be left unwritten).
+                        if (q == 0 && !ggml_node_has_n_uses(cgraph, midx[q], 1)) continue;
                         if (ggml_eb_glu_candidate(cgraph, ci, mdsts[q], &cepi)) is_glu = true;
                     }
                     if (!is_glu) continue;
                 }
                 if (cand->ne[0] == node->ne[0] && cand->src[0] == node->src[0]) continue;
                 if (cand->src[0]->type != node->src[0]->type && node->src[0]->type != GGML_TYPE_F32) continue;
+                // Hoisting a later mul_mat must not cross an in-place write to its activation or weight input.
+                if (ggml_eb_writes_overlap_range(node->src[1], cgraph, node_n + 1, ci - 1) ||
+                    ggml_eb_writes_overlap_range(cand->src[0], cgraph, node_n + 1, ci - 1)) continue;
                 if (ggml_eb_tensor_overlap(cand, node->src[1]) ||
                     ggml_eb_tensor_overlap(cand, node) ||
                     ggml_eb_tensor_overlaps_any_node(cand, cgraph, node_n + 1, ci - 1)) continue;
@@ -4309,16 +4345,14 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
                 ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
             } else if (cplan->exact_blas) {
-                // bind all team threads, including the caller's thread 0, only for a plan that runs the exact BLAS
-                // path: backends that did not switch the path on keep the placement they had
+                // bind all team threads, including the caller's thread 0, only for a plan that runs the exact BLAS path: backends that did not switch the path on keep the placement they had
 #if defined(__linux__)
                 restore_my_affinity = sched_getaffinity(0, sizeof(saved_my_affinity), &saved_my_affinity) == 0;
 #endif
                 ggml_cpu_autobind_thread(ith, n_threads);
             }
             ggml_graph_compute_thread(&threadpool->workers[ith]);
-            // OpenMP worker threads are reused across parallel regions: every thread restores its own affinity
-            // so the exact BLAS placement is not left behind for later non-exact parallel regions.
+            // OpenMP worker threads are reused across parallel regions: every thread restores its own affinity so the exact BLAS placement is not left behind for later non-exact parallel regions.
 #if defined(__linux__)
             if (restore_my_affinity) {
                 sched_setaffinity(0, sizeof(saved_my_affinity), &saved_my_affinity);

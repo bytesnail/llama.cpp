@@ -3182,16 +3182,16 @@ static const char * ggml_backend_cpu_buffer_type_get_name(ggml_backend_buffer_ty
 #define MPOL_INTERLEAVE 3
 #endif
 static void ggml_cpu_buffer_numa_interleave(void * ptr, size_t size) {
-    static int two_nodes = -1;
-    if (two_nodes < 0) {
-        two_nodes = 0;
+    static const int two_nodes = []() {
         FILE * f = fopen("/sys/devices/system/node/online", "r");
         if (f) {
             char buf[64];
-            if (fgets(buf, sizeof(buf), f) && strncmp(buf, "0-1", 3) == 0) two_nodes = 1;
+            const bool ok = fgets(buf, sizeof(buf), f) && strncmp(buf, "0-1", 3) == 0;
             fclose(f);
+            if (ok) return 1;
         }
-    }
+        return 0;
+    }();
     if (!two_nodes || size < (size_t) 4 * 1024 * 1024) return;
     long ps = sysconf(_SC_PAGESIZE);
     const size_t page = ps > 0 ? (size_t) ps : 4096;

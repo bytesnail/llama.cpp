@@ -699,7 +699,7 @@ static void print_mask(const T * data, int64_t n_tokens, int64_t n_kv, int64_t n
 
 bool llm_graph_input_attn_no_cache::can_reuse(const llm_graph_params & params) {
     const int64_t n_tokens = params.ubatch.n_tokens;
-    const int64_t n_kv     = GGML_PAD(n_tokens, 64);
+    const int64_t n_kv     = GGML_PAD(n_tokens, 256);
     const auto    type     = params.cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     bool res = true;
@@ -733,9 +733,7 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
     const auto fill_mask = [&](auto * data, int64_t ne, int n_swa, llama_swa_type swa_type, bool causal, const int32_t * scope) {
         using T = std::remove_reference_t<decltype(*data)>;
         // Fast path for one sequence id with sequential positions and no
-        // ALiBi/scope: every row's valid keys form a contiguous interval, so the
-        // mask is filled with bulk memory writes instead of the O(n_tokens^2)
-        // scalar loop below.
+        // ALiBi/scope: every row's valid keys form a contiguous interval, so the mask is filled with bulk memory writes instead of the O(n_tokens^2) scalar loop below.
         bool fast_ok = !hparams.use_alibi && scope == nullptr &&
                        ubatch->seq_id != nullptr && ubatch->pos != nullptr;
         if (fast_ok) {
@@ -3509,11 +3507,8 @@ llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() con
     // flash attention requires an f16 mask
     const auto type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
-    // note: there is no KV cache, so the KV values are the tokens of the batch.
-    // Only pad to the flash-attention KV tile (64) instead of the KV cache's 256
-    // alignment: short batches would otherwise run a mask/KV extent four times
-    // larger than the real sequence and compute masked padding tiles.
-    const int64_t n_kv = GGML_PAD(n_tokens, 64);
+    // Keep n_kv aligned to 256 (as with KV cache padding) so the K extent of the non-FA attn @ V GEMM matches KV-cache runs byte for byte and CUDA flash-attention 256-stride GQA shapes stay supported.
+    const int64_t n_kv = GGML_PAD(n_tokens, 256);
 
     inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, type_mask, n_kv, n_tokens, 1, 1);
     ggml_set_input(inp->self_attn_mask.raw);

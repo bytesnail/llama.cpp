@@ -166,7 +166,7 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
-// Looks up a function of the CPU backend through its registry, like the threadpool setter in graph_compute(). Returns null when the backend does not provide it.
+// Looks up a function through the backend's registry, like the threadpool setter in graph_compute(). Returns null when the backend does not provide it.
 static void * llama_cpu_proc(ggml_backend_t backend_cpu, const char * name) {
     ggml_backend_dev_t dev_cpu = backend_cpu ? ggml_backend_get_device(backend_cpu) : nullptr;
     ggml_backend_reg_t reg_cpu = dev_cpu ? ggml_backend_dev_backend_reg(dev_cpu) : nullptr;
@@ -524,7 +524,7 @@ llama_context::llama_context(
         }
 
         // add ACCEL backends (such as BLAS)
-        bool has_blas = false;
+        ggml_backend_t backend_blas = nullptr;
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
             if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
@@ -532,7 +532,9 @@ llama_context::llama_context(
                 if (backend == nullptr) {
                     throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev)));
                 }
-                has_blas |= strcmp(ggml_backend_name(backend), "BLAS") == 0;
+                if (strcmp(ggml_backend_name(backend), "BLAS") == 0) {
+                    backend_blas = backend;
+                }
                 backends.emplace_back(backend);
             }
         }
@@ -544,15 +546,25 @@ llama_context::llama_context(
         }
         backends.emplace_back(backend_cpu);
 
-        // Hand BLAS-eligible mul_mat ops to the bit-exact OpenBLAS orchestration
-        // inside ggml-cpu (the BLAS backend no longer claims them). Only when the
-        // scheduler has a BLAS backend: without one there is nothing to hand over,
-        // and switching the path on would change the arithmetic of this build.
-        if (has_blas) {
+        // Hand BLAS-eligible mul_mat ops to the bit-exact OpenBLAS orchestration in ggml-cpu only for pure-CPU contexts, and only on this context's own BLAS instance: other BLAS backends and GPU/hybrid contexts keep stock behavior.
+        bool pure_cpu =
+            (model.devices.empty() || model.n_gpu_layers() == 0) &&
+            cparams.ctx_other == nullptr &&
+            !model.has_tensor_overrides() &&
+            model.dev_output() != nullptr &&
+            ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        for (uint32_t il = 0; pure_cpu && il < model.hparams.n_layer_all; ++il) {
+            if (ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                pure_cpu = false;
+            }
+        }
+        if (backend_blas && pure_cpu) {
             using set_exact_blas_t = void (*)(ggml_backend_t, int);
             const auto set_exact_blas_fn = (set_exact_blas_t) llama_cpu_proc(backend_cpu, "ggml_backend_cpu_set_exact_blas");
-            if (set_exact_blas_fn) {
+            const auto set_yield_fn = (set_exact_blas_t) llama_cpu_proc(backend_blas, "ggml_backend_blas_set_yield_mul_mat");
+            if (set_exact_blas_fn && set_yield_fn) {
                 set_exact_blas_fn(backend_cpu, 1);
+                set_yield_fn(backend_blas, 1);
                 cpu_exact_blas = true;
             }
         }
@@ -2001,17 +2013,8 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
         }
     }
 
+    // Exact-blas cached adapter weights remain valid while the adapter lives; they are evicted on adapter/model destruction.
     sched_need_reserve = true;
-
-    // The exact path of the CPU backend caches converted LoRA weights by data address, and freed adapters may hand their
-    // memory to the next ones: drop the caches, they are rebuilt on the next use.
-    if (cpu_exact_blas) {
-        using drop_weights_t = void (*)(ggml_backend_t);
-        const auto drop_weights_fn = (drop_weights_t) llama_cpu_proc(backend_cpu, "ggml_backend_cpu_exact_blas_drop_weights");
-        if (drop_weights_fn) {
-            drop_weights_fn(backend_cpu);
-        }
-    }
 }
 
 bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {

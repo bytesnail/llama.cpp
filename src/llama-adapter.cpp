@@ -137,6 +137,23 @@ bool llama_adapter_cvec::apply(
 
 // lora
 
+llama_adapter_lora::~llama_adapter_lora() {
+    // Evict cached packed copies of this adapter's weights before its buffers are freed (adapter->model may already be null).
+    std::vector<const void *> bases;
+    std::vector<size_t>       sizes;
+    for (const auto & buf : bufs) {
+        if (buf && ggml_backend_buffer_is_host(buf.get())) {
+            void * base = ggml_backend_buffer_get_base(buf.get());
+            const size_t size = ggml_backend_buffer_get_size(buf.get());
+            if (base && size > 0) {
+                bases.push_back(base);
+                sizes.push_back(size);
+            }
+        }
+    }
+    llama_exact_blas_drop_weight_ranges(bases.data(), sizes.data(), sizes.size());
+}
+
 llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
     const std::string name(w->name);
 

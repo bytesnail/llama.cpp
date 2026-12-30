@@ -21,6 +21,8 @@
 
 struct ggml_backend_blas_context {
     int n_threads = GGML_DEFAULT_N_THREADS;
+    bool yield_mul_mat = false;
+    struct ggml_backend_device device = {};
     std::unique_ptr<char[]> work_data;
     size_t work_size = 0;
 #ifndef GGML_USE_OPENMP
@@ -28,8 +30,7 @@ struct ggml_backend_blas_context {
 #endif
 };
 
-// The thread count of the library is process-wide state. Every BLAS call of this backend sets it itself: out_prod can no longer rely on
-// the value that a mul_mat left behind, because mul_mat ops may be served by the CPU backend instead.
+// The thread count of the library is process-wide state. Every BLAS call of this backend sets it itself: out_prod can no longer rely on the value that a mul_mat left behind, because mul_mat ops may be served by the CPU backend instead.
 static void ggml_backend_blas_set_num_threads(int n_threads) {
 #if defined(GGML_BLAS_USE_OPENBLAS)
     openblas_set_num_threads(n_threads);
@@ -44,8 +45,7 @@ static void ggml_backend_blas_set_num_threads(int n_threads) {
 #endif
 }
 
-// The exact BLAS orchestration in ggml-cpu changes the same process-wide OpenBLAS thread count under a mutex in
-// libggml-cpu; take the same mutex so a cblas_sgemm here cannot interleave with its set/sgemm/restore sequence.
+// The exact BLAS orchestration in ggml-cpu changes the same process-wide OpenBLAS thread count under a mutex in libggml-cpu; take the same mutex so a cblas_sgemm here cannot interleave with its set/sgemm/restore sequence.
 typedef void (* ggml_backend_blas_exact_lock_fn_t)(int locked);
 
 static ggml_backend_blas_exact_lock_fn_t ggml_backend_blas_exact_lock_fn(void) {
@@ -328,13 +328,16 @@ static ggml_guid_t ggml_backend_blas_guid(void) {
     return &guid;
 }
 
+static void ggml_backend_blas_init_instance_device(ggml_backend_blas_context * ctx);
+
 ggml_backend_t ggml_backend_blas_init(void) {
     ggml_backend_blas_context * ctx = new ggml_backend_blas_context;
+    ggml_backend_blas_init_instance_device(ctx);
 
     ggml_backend_t backend = new ggml_backend {
         /* .guid    = */ ggml_backend_blas_guid(),
         /* .iface   = */ blas_backend_i,
-        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_blas_reg(), 0),
+        /* .device  = */ &ctx->device,
         /* .context = */ ctx,
     };
 
@@ -360,6 +363,13 @@ void ggml_backend_blas_set_n_threads(ggml_backend_t backend_blas, int n_threads)
 
     ggml_backend_blas_context * ctx = (ggml_backend_blas_context *)backend_blas->context;
     ctx->n_threads = n_threads;
+}
+
+void ggml_backend_blas_set_yield_mul_mat(ggml_backend_t backend_blas, int enabled) {
+    GGML_ASSERT(ggml_backend_is_blas(backend_blas));
+
+    ggml_backend_blas_context * ctx = (ggml_backend_blas_context *)backend_blas->context;
+    ctx->yield_mul_mat = enabled != 0;
 }
 
 // device interface
@@ -439,8 +449,8 @@ static ggml_backend_buffer_t ggml_backend_blas_device_buffer_from_host_ptr(ggml_
     GGML_UNUSED(max_tensor_size);
 }
 
-// True when a CPU backend in this process switched on the bit-exact OpenBLAS orchestration and its replicated driver is available: only then does ggml-cpu serve the large mul_mat ops that this backend would otherwise claim.
-static bool ggml_backend_blas_mul_mat_served_by_cpu(void) {
+// True when at least one CPU backend has exact-blas enabled and its replicated OpenBLAS kernel is available. False under the runtime env opt-out, unsupported OpenBLAS builds, or when no exact CPU backend is enabled, in which case BLAS keeps serving MUL_MAT itself.
+static bool ggml_backend_blas_exact_cpu_active(void) {
     static bool (* is_enabled)(void) = []() -> bool (*)(void) {
         ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (!dev_cpu) {
@@ -474,7 +484,7 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
         case GGML_OP_MUL_MAT:
         {
             // Everywhere else (other BLAS vendors, no OpenBLAS runtime, callers that did not opt in) the BLAS path stays as it was.
-            if (ggml_backend_blas_mul_mat_served_by_cpu()) {
+            if (dev && dev->context && ((const ggml_backend_blas_context *) dev->context)->yield_mul_mat && ggml_backend_blas_exact_cpu_active()) {
                 return false;
             }
 
@@ -546,6 +556,12 @@ static const struct ggml_backend_device_i ggml_backend_blas_device_i = {
     /* .event_synchronize    = */ NULL,
 };
 
+static void ggml_backend_blas_init_instance_device(ggml_backend_blas_context * ctx) {
+    ctx->device.iface   = ggml_backend_blas_device_i;
+    ctx->device.reg     = ggml_backend_blas_reg();
+    ctx->device.context = ctx;
+}
+
 // backend reg interface
 
 static const char * ggml_backend_blas_reg_get_name(ggml_backend_reg_t reg) {
@@ -578,6 +594,9 @@ static ggml_backend_dev_t ggml_backend_blas_reg_get_device(ggml_backend_reg_t re
 static void * ggml_backend_blas_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (std::strcmp(name, "ggml_backend_set_n_threads") == 0) {
         return (void *)ggml_backend_blas_set_n_threads;
+    }
+    if (std::strcmp(name, "ggml_backend_blas_set_yield_mul_mat") == 0) {
+        return (void *)ggml_backend_blas_set_yield_mul_mat;
     }
     return NULL;
 

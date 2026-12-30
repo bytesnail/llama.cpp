@@ -20,6 +20,7 @@
 #include "llama-memory-recurrent.h"
 
 #include "llama.h"
+#include "llama-adapter.h"
 #include "models/models.h"
 
 #include "ggml.h"
@@ -1582,6 +1583,24 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    // Evict cached packed copies of this model's weight buffers before those buffers are freed and their addresses recycled.
+    {
+        std::vector<const void *> bases;
+        std::vector<size_t>       sizes;
+        for (const auto & cb : pimpl->ctxs_bufs) {
+            for (const auto & buf : cb.second) {
+                if (buf && ggml_backend_buffer_is_host(buf.get())) {
+                    void * base = ggml_backend_buffer_get_base(buf.get());
+                    const size_t size = ggml_backend_buffer_get_size(buf.get());
+                    if (base && size > 0) {
+                        bases.push_back(base);
+                        sizes.push_back(size);
+                    }
+                }
+            }
+        }
+        llama_exact_blas_drop_weight_ranges(bases.data(), sizes.data(), sizes.size());
+    }
     for (auto * lora : loras) {
         delete lora;
     }

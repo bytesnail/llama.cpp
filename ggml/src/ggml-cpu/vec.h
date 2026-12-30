@@ -57,8 +57,7 @@ extern "C" {
 // global data
 //
 
-// precomputed gelu table for f16 (128 KB). Two zero entries are appended so the AVX2
-// i32gather in ggml_vec_gelu_f32/ggml_vec_geglu_f32 can read a full 4 bytes for index 0xffff.
+// precomputed gelu table for f16 (128 KB). Two zero entries are appended so the AVX2 i32gather in ggml_vec_gelu_f32/ggml_vec_geglu_f32 can read a full 4 bytes for index 0xffff.
 extern ggml_fp16_t ggml_table_gelu_f16[(1 << 16) + 2];
 
 // precomputed quick gelu table for f16 (128 KB)
@@ -1029,9 +1028,7 @@ inline static void ggml_vec_gelu_erf_bf16(const int n, ggml_bf16_t * y, const gg
 inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX2__) && defined(__F16C__)
-    // Bit-exact vectorization: the table input is the f32->f16 rounding of x,
-    // the table holds the f16-rounded result, and the boundary branches keep
-    // their exact thresholds (NaN takes the table path like the scalar loop).
+    // Bit-exact vectorization: the table input is the f32->f16 rounding of x, the table holds the f16-rounded result, and the boundary branches keep their exact thresholds (NaN takes the table path like the scalar loop).
     const __m256 vneg = _mm256_set1_ps(-10.0f);
     const __m256 vpos = _mm256_set1_ps(10.0f);
     const __m256 vzero = _mm256_setzero_ps();

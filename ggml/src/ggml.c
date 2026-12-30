@@ -8065,8 +8065,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                 int                        num_outputs) {
     GGML_ASSERT(outputs && num_outputs > 0);
 
-    // validate every index up front: the subgraph_uses loop below dereferences all of them before the
-    // per-index check of a later iteration would run
+    // validate every index up front: the subgraph_uses loop below dereferences all of them before the per-index check of a later iteration would run
     for (int i = 0; i < count; ++i) {
         if (node_idxs[i] < 0 || node_idxs[i] >= cgraph->n_nodes) {
             return false;

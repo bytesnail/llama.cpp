@@ -1,7 +1,9 @@
 #pragma once
 
 #include "ggml.h" // for ggml_log_level
+#include "ggml-backend.h"
 
+#include <cstddef>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -34,6 +36,22 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 //
 // helpers
 //
+
+// Evicts exact-blas cached weight copies sourced inside [bases[r], bases[r] + sizes[r]). Must be called before the backing weight buffers are freed so recycled addresses cannot hit stale cached copies. No-op without CPU exact-blas.
+inline void llama_exact_blas_drop_weight_ranges(const void * const * bases, const size_t * sizes, size_t n_ranges) {
+    if (n_ranges == 0) {
+        return;
+    }
+    using drop_ranges_t = void (*)(const void * const *, const size_t *, size_t);
+    static const drop_ranges_t fn = []() -> drop_ranges_t {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        return reg ? (drop_ranges_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_exact_blas_drop_weight_ranges") : nullptr;
+    }();
+    if (fn) {
+        fn(bases, sizes, n_ranges);
+    }
+}
 
 template <typename T>
 struct no_init {

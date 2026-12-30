@@ -144,16 +144,15 @@ extern "C" {
 
     GGML_BACKEND_API void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref);
 
-    // Run the large f32-output mul_mat ops that the BLAS backend would claim through the bit-exact replica of its OpenBLAS sgemm
-    // call (enabled != 0): the BLAS backend stops claiming them while any CPU backend of the process has this switched on.
+    // Run the large f32-output mul_mat ops that the BLAS backend would claim through the bit-exact replica of its OpenBLAS sgemm call (enabled != 0).
+    // A BLAS instance only stops claiming them when ggml_backend_blas_set_yield_mul_mat is also enabled on that instance; other BLAS instances are unaffected.
     // Weights must stay unchanged while the path is on; graph inputs and trainable parameters are never cached.
     GGML_BACKEND_API void ggml_backend_cpu_set_exact_blas(ggml_backend_t backend_cpu, int enabled);
 
     // True when a CPU backend has that path enabled and the OpenBLAS runtime it needs is available on this machine.
     GGML_BACKEND_API bool ggml_backend_cpu_exact_blas_enabled(void);
 
-    // Drop the converted weight copies of that path. Call it after weights were freed or replaced while the path stays on
-    // (for example LoRA adapters), otherwise results keep coming from the old copies.
+    // Drop all cached converted weight copies of that path. Only needed after manually rewriting or freeing raw weight buffers without destroying their owner (llama_model and llama_adapter_lora evict their own copies on destruction).
     GGML_BACKEND_API void ggml_backend_cpu_exact_blas_drop_weights(ggml_backend_t backend_cpu);
 
     GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cpu_reg(void);

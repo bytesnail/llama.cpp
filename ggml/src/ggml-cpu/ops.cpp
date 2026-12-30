@@ -20,6 +20,7 @@
 #include <cmath>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 // ggml_compute_forward_dup
@@ -4454,8 +4455,7 @@ static void ggml_compute_forward_rms_norm_f32(
                 }
                 vx = _mm256_mul_ps(vx, vs);
                 if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL_ADD) {
-                    // Prevent contracting the multiply and add into an FMA: the
-                    // unfused graph rounds the product to f32 first.
+                    // Prevent contracting the multiply and add into an FMA: the unfused graph rounds the product to f32 first.
 #if defined(_MSC_VER)
                     __m256 vw = ggml_rms_norm_mul_round(vx, _mm256_loadu_ps(w + i00));
 #else
@@ -4474,8 +4474,7 @@ static void ggml_compute_forward_rms_norm_f32(
             for (; i00 < ne00; ++i00) {
 #if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
                 if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL_ADD) {
-                    // Explicit scalar intrinsics keep the two multiplications and
-                    // the addition separately rounded like the unfused ops.
+                    // Explicit scalar intrinsics keep the two multiplications and the addition separately rounded like the unfused ops.
                     __m128 vt = _mm_mul_ss(_mm_set_ss(x[i00]), _mm_set_ss(scale));
                     __m128 vv = _mm_mul_ss(vt, _mm_set_ss(w[i00]));
                     __m128 vr = _mm_set_ss(r[i00]);
@@ -4526,11 +4525,7 @@ static void ggml_compute_forward_rms_norm_f32(
         }
     };
 
-    // Process four rows at a time: each row keeps the exact sequential double
-    // accumulation order of the reference loop, while independent rows hide the
-    // floating-point add latency. Rows are flattened over all three outer
-    // dimensions so tensors like [head_dim, n_heads, n_tokens] spread across the
-    // whole team instead of only ne01 threads.
+    // Process four rows at a time: each row keeps the exact sequential double accumulation order of the reference loop, while independent rows hide the floating-point add latency. Rows are flattened over all three outer dimensions so tensors like [head_dim, n_heads, n_tokens] spread across the whole team instead of only ne01 threads.
     const int64_t nrows = ne01 * ne02 * ne03;
     auto row_ptrs = [&](int64_t flat, const float *& x, float *& y, float *& ypre, const float *& w, const float *& r) {
         const int64_t i01 = flat % ne01;
@@ -4767,9 +4762,7 @@ void ggml_compute_forward_rms_norm_mul_fused(
     }
 }
 
-// Fused RMS_NORM + MUL + CONT(permute dims 1 and 2): writes the transposed result
-// directly, avoiding the intermediate contiguous copies. Arithmetic is identical to
-// the unfused RMS_NORM, MUL and CONT nodes.
+// Fused RMS_NORM + MUL + CONT(permute dims 1 and 2): writes the transposed result directly, avoiding the intermediate contiguous copies. Arithmetic is identical to the unfused RMS_NORM, MUL and CONT nodes.
 void ggml_compute_forward_rms_norm_mul_permute12_fused(
         const ggml_compute_params * params,
         ggml_tensor * dst_rms_norm,
@@ -4809,8 +4802,7 @@ void ggml_compute_forward_rms_norm_mul_permute12_fused(
     const int64_t nrows = ne01 * ne02 * ne03;
 
     auto row_ptrs = [&](int64_t flat, const float *& x, float *& y, const float *& w) {
-        // Tokens (ne02) vary fastest in flat order so the transposed destination
-        // writes run along contiguous token rows within one layer.
+        // Tokens (ne02) vary fastest in flat order so the transposed destination writes run along contiguous token rows within one layer.
         const int64_t i02 = flat % ne02;
         const int64_t t   = flat / ne02;
         const int64_t i01 = t % ne01;
@@ -4921,8 +4913,7 @@ void ggml_compute_forward_rms_norm_mul_permute12_fused(
     }
 }
 
-// Fused MUL(scalar) + RMS_NORM + MUL: computes dst_mul = rms_norm(x * scale) * w in one pass,
-// preserving the separately rounded pre-scale of the unfused MUL node.
+// Fused MUL(scalar) + RMS_NORM + MUL: computes dst_mul = rms_norm(x * scale) * w in one pass, preserving the separately rounded pre-scale of the unfused MUL node.
 void ggml_compute_forward_mul_rms_norm_mul_fused(
         const ggml_compute_params * params,
         ggml_tensor * dst_mul_pre,
@@ -7353,8 +7344,7 @@ void ggml_compute_forward_rope_back(
 }
 
 // Fused RMS_NORM + MUL (norm weight) + ROPE for F32 q/k norm+rope chains.
-// The normalized rounded f32 row feeds the exact same rotate_pairs math as the
-// standalone rope op; only the intermediate tensor round-trip and barrier go away.
+// The normalized rounded f32 row feeds the exact same rotate_pairs math as the standalone rope op; only the intermediate tensor round-trip and barrier go away.
 struct eb_rope_cache_entry {
     int32_t pos;
     int64_t ne0;
@@ -7579,8 +7569,8 @@ void ggml_compute_forward_rms_norm_mul_rope_fused(
                     }
                 }
                 const int64_t rot_start = n_offs;
-                const int64_t rot_end   = n_offs + n_dims;
-                const bool fast_geom = (n_offs >= 0) && ((n_offs & 1) == 0) && ((n_dims & 1) == 0) && (rot_end <= ne0);
+                const int64_t rot_end   = (int64_t) n_offs + n_dims;
+                const bool fast_geom = (n_dims > 0) && (n_offs >= 0) && ((n_offs & 1) == 0) && ((n_dims & 1) == 0) && (rot_end <= ne0);
                 for (int j = 0; j < c; ++j) {
                     const float mean  = s[j] / (ggml_float) ne0;
                     const float scale = 1.0f / sqrtf(mean + eps);
@@ -7652,7 +7642,7 @@ void ggml_compute_forward_rms_norm_mul_rope_fused(
                                 const float x1 = norm1(p0 + 1);
                                 const float cos_theta = cache[i0 + 0];
                                 const float sin_theta = cache[i0 + 1];
-#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+#if (defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)) && defined(__FMA__)
                                 const float t = _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(x1), _mm_set_ss(sin_theta)));
                                 dst_row[p0] = _mm_cvtss_f32(_mm_fmsub_ss(_mm_set_ss(x0), _mm_set_ss(cos_theta), _mm_set_ss(t)));
                                 const float t2 = _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(x1), _mm_set_ss(cos_theta)));
@@ -7693,7 +7683,7 @@ void ggml_compute_forward_rms_norm_mul_rope_fused(
                                 const float x1 = norm1(ic + n_offset);
                                 const float cos_theta = cache[i0 + 0];
                                 const float sin_theta = cache[i0 + 1];
-#if defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)
+#if (defined(__SSE__) || defined(_M_X64) || defined(_M_IX86)) && defined(__FMA__)
                                 const float t = _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(x1), _mm_set_ss(sin_theta)));
                                 dst_row[ic] = _mm_cvtss_f32(_mm_fmsub_ss(_mm_set_ss(x0), _mm_set_ss(cos_theta), _mm_set_ss(t)));
                                 const float t2 = _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(x1), _mm_set_ss(cos_theta)));
@@ -10249,7 +10239,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             const int i3 = iq3;
 
             // permute(0, 2, 1, 3)
-            memcpy((char *) dst->data + (i3*ne2*ne1 + i2 + i1*ne1)*nb1, VKQ32, nb1);
+            memcpy((char *) dst->data + (size_t) i3 * nb3 + (size_t) i1 * nb2 + (size_t) i2 * nb1, VKQ32, (size_t) DV * sizeof(float));
         }
     }
 }
@@ -10259,8 +10249,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 // ---------------------------------------------------------------------------
 // Mask interval cache: recognizes masks consisting only of +0.0 (attend) and
 // -inf (masked), with a single contiguous attend interval per query row.
-// The mask tensor is the same for all layers/heads of a graph compute, so we
-// scan it once per graph and let flash attention skip mask memory traffic.
+// The mask tensor is the same for all layers/heads of a graph compute, so we scan it once per graph and let flash attention skip mask memory traffic.
 
 extern "C" void ggml_cpu_mask_epoch_advance(void);
 
@@ -10294,8 +10283,7 @@ extern "C" void ggml_cpu_mask_epoch_advance(void) {
 static thread_local std::shared_ptr<const MaskIntervalMeta> tl_last;
 std::shared_ptr<const MaskIntervalMeta> mask_interval_lookup(const ggml_tensor * mask, int64_t n_kv) {
     const uint64_t epoch = g_mask_epoch.load(std::memory_order_acquire);
-    // Only an immutable graph input can be reused by tensor identity within one graph compute: a computed
-    // mask may share its data address with another tensor (galloc/arena reuse) or change inside the graph.
+    // Only an immutable graph input can be reused by tensor identity within one graph compute: a computed mask may share its data address with another tensor (galloc/arena reuse) or change inside the graph.
     const bool cacheable = mask->op == GGML_OP_NONE && mask->view_src == nullptr &&
         (mask->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM)) == GGML_TENSOR_FLAG_INPUT;
     if (cacheable) {
@@ -10550,6 +10538,7 @@ static inline void fa_apply_mask_fast_avx2(float * KQ, int tile_rows, const ggml
 template <int RM, int RN>
 static inline void fa_gemm_uk_zero(float * GGML_RESTRICT C, const float * GGML_RESTRICT A,
                                    const float * GGML_RESTRICT B, int K, int N, int ldb, int lda, int ldc) {
+    (void) N;
     __m256 acc[RM][RN];
     const float * ap[RM];
     #pragma GCC unroll 16
@@ -10588,6 +10577,7 @@ static inline void fa_gemm_uk_zero(float * GGML_RESTRICT C, const float * GGML_R
 template <int RM, int RN>
 static inline void fa_gemm_uk_add_ld(float * GGML_RESTRICT C, const float * GGML_RESTRICT A,
                                      const float * GGML_RESTRICT B, int K, int N, int ldb, int lda, int ldc) {
+    (void) N;
     __m256 acc[RM][RN];
     const float * ap[RM];
     #pragma GCC unroll 16
@@ -10626,6 +10616,7 @@ static inline void fa_gemm_uk_add_ld(float * GGML_RESTRICT C, const float * GGML
 template <int RM>
 static inline void fa_gemm_tail_zero(float * GGML_RESTRICT C, const float * GGML_RESTRICT A,
                                      const float * GGML_RESTRICT B, int K, int N, int cols, int ldb, int lda, int ldc) {
+    (void) N;
     const __m256i mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(cols), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
     __m256 acc[RM];
     for (int i = 0; i < RM; ++i) acc[i] = _mm256_setzero_ps();
@@ -10689,6 +10680,7 @@ static inline void fa_gemm_uk(float * GGML_RESTRICT C, const float * GGML_RESTRI
 template <int RM>
 static inline void fa_gemm_tail_add(float * GGML_RESTRICT C, const float * GGML_RESTRICT A,
                                     const float * GGML_RESTRICT B, int K, int N, int cols, int ldb, int lda, int ldc) {
+    (void) N;
     const __m256i mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(cols), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
     __m256 acc[RM];
     for (int i = 0; i < RM; ++i) acc[i] = _mm256_maskload_ps(C + (size_t) i * (size_t) ldc, mask);
@@ -10703,10 +10695,7 @@ static inline void fa_gemm_tail_add(float * GGML_RESTRICT C, const float * GGML_
     }
 }
 
-// One block of RM rows over all N columns. Wider column blocking uses the
-// register budget for the short row remainders, where the original RM=1
-// kernel processed one row at a time at a fraction of the FMA rate. Every
-// output element still accumulates k = 0,1,2,... in the same order.
+// One block of RM rows over all N columns. Wider column blocking uses the register budget for the short row remainders, where the original RM=1 kernel processed one row at a time at a fraction of the FMA rate. Every output element still accumulates k = 0,1,2,... in the same order.
 template <int RM, bool ZERO>
 static inline void fa_gemm_rblock(float * GGML_RESTRICT C, const float * GGML_RESTRICT A,
                                   const float * GGML_RESTRICT B, int K, int N, int ldb, int lda, int ldc) {
@@ -10737,10 +10726,8 @@ template <bool ZERO>
 static inline void fa_simd_gemm_rows(float * GGML_RESTRICT C, const float * GGML_RESTRICT A,
                                      const float * GGML_RESTRICT B, int M, int K, int N, int ldb, int lda, int ldc) {
     int ii = 0;
-    // Walking the 16-column B slices in the outer loop keeps each slice resident
-    // in L1 across all row blocks instead of reloading it for every row block.
-    // For QK this pays off while the B slice + A block fit L1 (K <= 256; larger K
-    // reloads A too often); for PV (short K) the wider feature slice benefits too.
+    // Walking the 16-column B slices in the outer loop keeps each slice resident in L1 across all row blocks instead of reloading it for every row block.
+    // For QK this pays off while the B slice + A block fit L1 (K <= 256; larger K reloads A too often); for PV (short K) the wider feature slice benefits too.
     const bool use_co = ZERO ? (K <= 256) : (K > 0 && K <= 256 && (N & 15) == 0 && N >= 128);
     if ((N & 15) == 0 && use_co && M >= 6) {
         const int main_m = M - (M % 6);
@@ -10805,9 +10792,7 @@ static inline void fa_zero_f32(float * p, int n) {
 }
 
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(__AVX512F__)
-// QK GEMM for the rows that overlap this KV tile, followed by the exact fused
-// scale/mask/online-softmax update. Shared by the per-thread tiled path and the
-// head-shared packed-K/V path so both execute the same arithmetic.
+// QK GEMM for the rows that overlap this KV tile, followed by the exact fused scale/mask/online-softmax update. Shared by the per-thread tiled path and the head-shared packed-K/V path so both execute the same arithmetic.
 static inline void fa_fused_qk_softmax(
         float * KQ, const float * Q_gemm, const float * K_tile,
         int tile_rows, int DK, float scale, int64_t ic,
@@ -11128,15 +11113,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         // k_tmp:  DK (temporary F32 row for dequantizing K)
         constexpr int64_t FA_PAD = (int64_t) GGML_FA_SCRATCH_PAD;
         const int64_t fa_stride = Q_TILE_SZ*DK + 2*Q_TILE_SZ*KV_TILE_SZ + Q_TILE_SZ*DV + KV_TILE_SZ*DV + KV_TILE_SZ*DK + DK + 7*FA_PAD;
-        // params->wdata is only guaranteed 16-byte aligned; the AVX2 GEMM
-        // microkernel needs all scratch buffers 32-byte aligned (64 is best)
-        // to avoid cache-line split loads.
+        // params->wdata is only guaranteed 16-byte aligned; the AVX2 GEMM microkernel needs all scratch buffers 32-byte aligned (64 is best) to avoid cache-line split loads.
         const uintptr_t wd_addr = (uintptr_t) params->wdata;
         float * base = (float *) (((wd_addr + 63) & ~(uintptr_t) 63)) + ith * fa_stride;
 
-        // The exact relative padding of these buffers matters a lot for L2
-        // set conflicts with the OpenBLAS-free GEMM inner loop (roughly 50%
-        // faster than tightly packed layouts on Broadwell).
+        // The exact relative padding of these buffers matters a lot for L2 set conflicts with the OpenBLAS-free GEMM inner loop (roughly 50% faster than tightly packed layouts on Broadwell).
         float * Q_q    = base;
         float * KQ     = Q_q + Q_TILE_SZ * DK + FA_PAD;
         float * VKQ32  = KQ + Q_TILE_SZ * KV_TILE_SZ + FA_PAD;
@@ -11442,7 +11423,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             const int i1 = iq1 + tq;
             const int i2 = iq2;
             const int i3 = iq3;
-            char * dst_row = (char *) dst->data + (i3*ne2*ne1 + i2 + i1*ne1)*nb1;
+            char * dst_row = (char *) dst->data + (size_t) i3 * nb3 + (size_t) i1 * nb2 + (size_t) i2 * nb1;
 
             if (dst_dense) {
 #if defined(__AVX2__)
@@ -11459,7 +11440,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 #endif
             } else {
                 ggml_vec_scale_f32(DV, VKQ32 + tq * DV, S_inv);
-                memcpy(dst_row, src_row, nb1);
+                memcpy(dst_row, src_row, (size_t) DV * sizeof(float));
             }
         }
 
@@ -11468,11 +11449,16 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 }
 
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(__AVX512F__)
-struct fa_shared_ctrl { int ctr; int pack_ctr[2]; int q_ctr[2]; int pad[11]; };
+struct fa_shared_ctrl {
+    std::atomic<int> ctr;
+    std::atomic<int> pack_ctr[2];
+    std::atomic<int> q_ctr[2];
+    int pad[11];
+};
+static_assert(sizeof(fa_shared_ctrl) <= 16 * sizeof(float), "shared control block must fit in the 16-float header");
 
 static int fa_system_numa_nodes(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static const int cached = []() {
         int n = 0;
 #if defined(__linux__)
         struct stat st;
@@ -11483,8 +11469,8 @@ static int fa_system_numa_nodes(void) {
             else break;
         }
 #endif
-        cached = n;
-    }
+        return n;
+    }();
     return cached;
 }
 
@@ -11498,11 +11484,7 @@ static inline int fa_thread_numa_node(void) {
     return 0;
 }
 
-// Head-shared packed K/V path: K (transposed per 64-row tile) and V (f32 rows)
-// are packed once per KV head into the shared workspace and reused by every
-// query tile of all query heads mapped to that KV head. Arithmetic per query
-// row is identical to the tiled path (same QK dot order, same online softmax
-// update, same PV accumulation order); only packing work and storage change.
+// Head-shared packed K/V path: K (transposed per 64-row tile) and V (f32 rows) are packed once per KV head into the shared workspace and reused by every query tile of all query heads mapped to that KV head. Arithmetic per query row is identical to the tiled path (same QK dot order, same online softmax update, same PV accumulation order); only packing work and storage change.
 static void ggml_compute_forward_flash_attn_ext_tiled_prepacked(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -11592,11 +11574,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled_prepacked(
         ? (total_pack_tasks_node + nth * 8 - 1) / (nth * 8) : 1;
 
     if (ith == 0) {
-        __atomic_store_n(&ctrl->ctr, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&ctrl->pack_ctr[0], 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&ctrl->pack_ctr[1], 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&ctrl->q_ctr[0], 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&ctrl->q_ctr[1], 0, __ATOMIC_RELAXED);
+        new (shared) fa_shared_ctrl();
+        ctrl->ctr.store(0, std::memory_order_relaxed);
+        ctrl->pack_ctr[0].store(0, std::memory_order_relaxed);
+        ctrl->pack_ctr[1].store(0, std::memory_order_relaxed);
+        ctrl->q_ctr[0].store(0, std::memory_order_relaxed);
+        ctrl->q_ctr[1].store(0, std::memory_order_relaxed);
     }
     ggml_barrier_spin(params->threadpool);
     // Each thread first consumes the queue of the socket it runs on, then helps with the other socket's queue:
@@ -11606,7 +11589,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled_prepacked(
         float * Kpack = Kpack_all + (size_t) slot * k_all;
         float * Vpack = Vpack_all + (size_t) slot * v_all;
         for (;;) {
-            const int pt0 = __atomic_fetch_add(&ctrl->pack_ctr[slot], pack_batch, __ATOMIC_RELAXED);
+            const int pt0 = ctrl->pack_ctr[slot].fetch_add(pack_batch, std::memory_order_relaxed);
             if (pt0 >= total_pack_tasks_node) break;
             const int pt1 = pt0 + pack_batch < total_pack_tasks_node ? pt0 + pack_batch : total_pack_tasks_node;
             for (int pt = pt0; pt < pt1; ++pt) {
@@ -11647,7 +11630,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled_prepacked(
         const float * Kpack = Kpack_all + (size_t) slot * k_all;
         const float * Vpack = Vpack_all + (size_t) slot * v_all;
         for (;;) {
-            const int task = __atomic_fetch_add(&ctrl->q_ctr[slot], 1, __ATOMIC_RELAXED);
+            const int task = ctrl->q_ctr[slot].fetch_add(1, std::memory_order_relaxed);
             if (task >= total_q_tiles_node) break;
             const int kh_local = task / tasks_per_kh;
             const int kh = split_socket ? (slot ? (int) nek2 / 2 : 0) + kh_local : kh_local;
@@ -11723,7 +11706,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled_prepacked(
                 const float * src_row = VKQ32 + tq * DV;
                 const int i1 = (int) iq1 + tq;
                 const int i2 = iq2;
-                char * dst_row = (char *) dst->data + (i2 + i1 * (int) ne1) * nb1;
+                char * dst_row = (char *) dst->data + (size_t) i1 * nb2 + (size_t) i2 * nb1;
                 if (dst_dense) {
                     const __m256 vs = _mm256_set1_ps(S_inv);
                     float * dr = (float *) dst_row;
@@ -11734,7 +11717,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled_prepacked(
                     for (; d < DV; ++d) dr[d] = src_row[d] * S_inv;
                 } else {
                     ggml_vec_scale_f32(DV, VKQ32 + tq * DV, S_inv);
-                    memcpy(dst_row, src_row, nb1);
+                    memcpy(dst_row, src_row, (size_t) DV * sizeof(float));
                 }
             }
         }
@@ -11770,8 +11753,6 @@ static void ggml_flash_attn_ext_reduce_partials(
     const float * partials_base    = (const float *) params->wdata + partials_offset;
 
     // Output layout
-    const int64_t ne1 = dst->ne[1];
-    const int64_t ne2 = dst->ne[2];
     const size_t  nb1 = dst->nb[1];
 
     // Each thread reduces a subset of query heads
@@ -11810,7 +11791,7 @@ static void ggml_flash_attn_ext_reduce_partials(
             ggml_vec_scale_f32(DV, VKQ_final, S_inv);
         }
         // iq1=0, iq3=0 for decode
-        memcpy((char *) dst->data + (0*ne2*ne1 + q_head + 0*ne1)*nb1, VKQ_final, nb1);
+        memcpy((char *) dst->data + (size_t) q_head * nb1, VKQ_final, (size_t) DV * sizeof(float));
     }
 }
 
@@ -11942,8 +11923,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         // disable for NUMA
         const bool disable_chunking = ggml_is_numa();
 
-        // One Q tile per dynamic chunk gives fine-grained load balancing
-        // across threads without changing per-row arithmetic.
+        // One Q tile per dynamic chunk gives fine-grained load balancing across threads without changing per-row arithmetic.
         int64_t chunk_size = (int64_t) ggml_fa_tile_config::Q;
         int64_t nchunk     = (nr + chunk_size - 1) / chunk_size;
 
@@ -11980,8 +11960,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         int current_chunk = ith;
 
         while (current_chunk < nchunk) {
-            // Heavy (late-position causal / expensive) chunks are handed out
-            // first so light chunks fill the tail of the schedule.
+            // Heavy (late-position causal / expensive) chunks are handed out first so light chunks fill the tail of the schedule.
             const int64_t chunk_id = nchunk - 1 - current_chunk;
             const int64_t ir0 = dr * chunk_id;
             const int64_t ir1 = MIN(ir0 + dr, nr);
@@ -14807,8 +14786,7 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
 
     const int ith = params->ith;
     const int nth = params->nth;
-    // The loss adds the partial sums of the partitions in partition order, so the result depends on their count: partition by the
-    // logical thread count (equals nth unless the backend runs a wider worker team), a thread takes several partitions if the team is smaller.
+    // The loss adds the partial sums of the partitions in partition order, so the result depends on their count: partition by the logical thread count (equals nth unless the backend runs a wider worker team), a thread takes several partitions if the team is smaller.
     const int nth_part = params->nth_logical > 0 ? params->nth_logical : nth;
     const int nth_buf  = MAX(nth, nth_part);
 

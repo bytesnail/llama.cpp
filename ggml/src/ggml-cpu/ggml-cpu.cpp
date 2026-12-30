@@ -46,8 +46,7 @@
 
 #include "exact-blas.h"
 
-// Count distinct physical CPU cores among the CPUs this process may run on (used to size the worker team while the
-// configured thread count is preserved as the arithmetic partition parameter).
+// Count distinct physical CPU cores among the CPUs this process may run on (used to size the worker team while the configured thread count is preserved as the arithmetic partition parameter).
 static int ggml_cpu_physical_cores() {
     static int cached = -1;
     static std::once_flag once;
@@ -186,6 +185,7 @@ static void ggml_backend_cpu_free(ggml_backend_t backend) {
 struct ggml_backend_plan_cpu {
     struct ggml_cplan cplan;
     struct ggml_cgraph cgraph;
+    bool              exact_blas_planned;
 };
 
 static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend_t backend, const struct ggml_cgraph * cgraph) {
@@ -199,6 +199,7 @@ static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend
     cpu_plan->cplan = ggml_graph_plan(cgraph, team, tp);
     cpu_plan->cplan.n_threads_logical = logical;
     cpu_plan->cplan.exact_blas = cpu_ctx->exact_blas ? 1 : 0;
+    cpu_plan->exact_blas_planned = cpu_ctx->exact_blas;
     cpu_plan->cgraph = *cgraph; // FIXME: deep copy
 
     if (cpu_plan->cplan.work_size > 0) {
@@ -225,13 +226,16 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
     GGML_UNUSED(backend);
 }
 
+static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+
 static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
-    // the cached plan keeps its work buffer: exact_blas on a plan built while disabled is skipped by the
-    // workspace size check in ggml_compute_forward_mul_mat
-    cpu_plan->cplan.exact_blas = cpu_ctx->exact_blas ? 1 : 0;
+    // A cached plan keeps its plan-time work buffer, team size and exact_blas workspace layout: if exact_blas changed since the plan was created, replan with a matching work buffer instead of toggling cplan.exact_blas.
+    if (cpu_ctx->exact_blas != cpu_plan->exact_blas_planned) {
+        return ggml_backend_cpu_graph_compute(backend, &cpu_plan->cgraph);
+    }
 
     return ggml_graph_compute(&cpu_plan->cgraph, &cpu_plan->cplan);
 }
@@ -884,6 +888,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_exact_blas_drop_weights") == 0) {
         return (void *)ggml_backend_cpu_exact_blas_drop_weights;
+    }
+    if (strcmp(name, "ggml_backend_cpu_exact_blas_drop_weight_ranges") == 0) {
+        return (void *)ggml_cpu_exact_blas_drop_weight_ranges;
     }
     if (strcmp(name, "ggml_backend_cpu_blas_thread_lock") == 0) {
         return (void *)ggml_cpu_exact_blas_blas_thread_lock;

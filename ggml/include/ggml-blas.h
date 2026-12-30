@@ -17,6 +17,9 @@ GGML_BACKEND_API bool ggml_backend_is_blas(ggml_backend_t backend);
 // for openblas and blis, this will also set the number of threads used for blas operations
 GGML_BACKEND_API void ggml_backend_blas_set_n_threads(ggml_backend_t backend_blas, int n_threads);
 
+// When enabled != 0, this BLAS backend instance declines MUL_MAT so an exact-blas CPU backend can serve it.
+GGML_BACKEND_API void ggml_backend_blas_set_yield_mul_mat(ggml_backend_t backend_blas, int enabled);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_blas_reg(void);
 
 

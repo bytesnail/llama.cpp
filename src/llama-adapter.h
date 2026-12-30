@@ -78,7 +78,7 @@ struct llama_adapter_lora {
     std::vector<llama_token> alora_invocation_tokens;
 
     explicit llama_adapter_lora(llama_model * model) : model(model) {}
-    ~llama_adapter_lora() = default;
+    ~llama_adapter_lora();
 
     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
 

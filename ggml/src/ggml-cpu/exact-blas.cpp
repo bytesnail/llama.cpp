@@ -1,17 +1,8 @@
 // Bit-exact reimplementation of the OpenBLAS sgemm path for ggml-cpu.
 //
-// Previously the ggml BLAS backend converted src0 to f32 and called
-// cblas_sgemm(..., n_threads) for every mul_mat node. That call is
-// deterministic but its bit pattern depends on OpenBLAS's internal thread
-// partition (it uses different kernel grouping at region boundaries). To speed
-// it up without changing a single bit, this file reproduces the exact sequence
-// of OpenBLAS HASWELL kernel/packing calls chosen by its level3_thread driver
-// for the configured thread count, but schedules the kernel calls across all
-// physical cores with packed weight cache and dynamic load balancing.
+// Previously the ggml BLAS backend converted src0 to f32 and called cblas_sgemm(..., n_threads) for every mul_mat node. That call is deterministic but its bit pattern depends on OpenBLAS's internal thread partition (it uses different kernel grouping at region boundaries). To speed it up without changing a single bit, this file reproduces the exact sequence of OpenBLAS HASWELL kernel/packing calls chosen by its level3_thread driver for the configured thread count, but schedules the kernel calls across all physical cores with packed weight cache and dynamic load balancing.
 //
-// For shapes/configurations that do not match the replica (or on CPUs or OpenBLAS builds whose sgemm the replica does
-// not reproduce, which is checked once per thread count against the real cblas_sgemm) it falls back to calling the real
-// cblas_sgemm from the same library, which is trivially bit-identical.
+// For shapes/configurations that do not match the replica (or on CPUs or OpenBLAS builds whose sgemm the replica does not reproduce, which is checked once per thread count against the real cblas_sgemm) it falls back to calling the real cblas_sgemm from the same library, which is trivially bit-identical.
 
 #include "exact-blas.h"
 #include "ggml-cpu-impl.h"
@@ -73,8 +64,7 @@ typedef void (*cblas_sgemm_fn)(int, int, int, int, int, int, float,
 typedef void (*set_threads_fn)(int);
 typedef int  (*get_threads_fn)(void);
 
-// OpenBLAS 0.3.25 DYNAMIC_ARCH HASWELL runtime parameters: interface/gemm.c and
-// driver/level3/level3_thread.c, with the Haswell values from the gotoblas table.
+// OpenBLAS 0.3.25 DYNAMIC_ARCH HASWELL runtime parameters: interface/gemm.c and driver/level3/level3_thread.c, with the Haswell values from the gotoblas table.
 constexpr long GEMM_P = 320;
 constexpr long GEMM_Q = 320;
 constexpr long UNROLL_M = 8;
@@ -90,13 +80,11 @@ constexpr int  CBLAS_NO_TRANS = 111;
 constexpr int  CBLAS_TRANS = 112;
 constexpr int  MAX_CHUNKS = 64;
 constexpr int  MAX_PART_THREADS = 64;
-// Padding between 8-column weight blocks of a K chunk. Chunks whose packed block
-// stride is a multiple of 4 KiB alias in L1 sets for the two weight streams.
+// Padding between 8-column weight blocks of a K chunk. Chunks whose packed block stride is a multiple of 4 KiB alias in L1 sets for the two weight streams.
 constexpr long GEMM_WPAD = 16;
 static inline long eb_chunk_pad(long kc) { return ((kc & 127) == 0) ? GEMM_WPAD : 0; }
 static inline long eb_wstride(long kc) { return kc * 8 + eb_chunk_pad(kc); }
-// Keep one group of packed activation chunks around 32 MiB so it stays close
-// to the shared L3 while the output tile is accumulated across chunks.
+// Keep one group of packed activation chunks around 32 MiB so it stays close to the shared L3 while the output tile is accumulated across chunks.
 constexpr size_t B_PACK_BUDGET = (size_t) 32 * 1024 * 1024;
 // Packed activation reuse cache (q/k/v and gate/up share the same input).
 // Only activations whose packed form fits comfortably are cached.
@@ -158,12 +146,9 @@ void init_lib() {
     g_lib.set_num_threads = (set_threads_fn)    dlsym(handle, "openblas_set_num_threads");
     g_lib.get_num_threads = (get_threads_fn)    dlsym(handle, "openblas_get_num_threads");
     const char * cfg = get_config ? get_config() : nullptr;
-    // The real sgemm is called from inside the OpenMP region of ggml_graph_compute. An OpenBLAS built with USE_OPENMP
-    // would nest its own OpenMP there, which is serialized or may hang: such a library is left to the BLAS backend.
+    // The real sgemm is called from inside the OpenMP region of ggml_graph_compute. An OpenBLAS built with USE_OPENMP would nest its own OpenMP there, which is serialized or may hang: such a library is left to the BLAS backend.
     const bool omp_build = cfg && strstr(cfg, "USE_OPENMP") != nullptr;
-    // Without NO_AFFINITY the library compiles in the NUMA branch of interface/gemm.c: on a multi-node machine with
-    // evenly spread threads it splits sgemm across nodes via gemm_thread_mn (nthreads /= nodes), which this replica
-    // does not model. Such builds leave the exact path off instead of returning non-identical low bits.
+    // Without NO_AFFINITY the library compiles in the NUMA branch of interface/gemm.c: on a multi-node machine with evenly spread threads it splits sgemm across nodes via gemm_thread_mn (nthreads /= nodes), which this replica does not model. Such builds leave the exact path off instead of returning non-identical low bits.
     const bool numa_split = cfg && strstr(cfg, "NO_AFFINITY") == nullptr && numa_node_count() > 1;
     // Runtime opt-out (for troubleshooting and A/B measurements) with the same effect as the compile-time GGML_CPU_EXACT_BLAS_DISABLE.
     const char * env_disable = getenv("GGML_CPU_EXACT_BLAS_DISABLE");
@@ -222,13 +207,8 @@ std::vector<f32_buf> g_retired;
 // Calls of the exact path that are running, one unit per participating thread: a buffer dropped from the caches is freed only when this is zero.
 std::atomic<int> g_inflight{0};
 
-// Model weights are leaf tensors (no producer op). Type conversions and packed
-// copies may only be cached for those; transient activations used as src0 (for
-// example the transposed embedding matrix during pooling) are reused addresses
-// whose contents change every graph. Graph inputs and trainable parameters keep
-// their address while their content changes, so they are not cached either.
-// Tensors in a compute buffer can be rewritten by the scheduler (for example the
-// per-split input copies of ggml_backend_sched) while keeping their address.
+// Model weights are leaf tensors (no producer op). Type conversions and packed copies may only be cached for those; transient activations used as src0 (for example the transposed embedding matrix during pooling) are reused addresses whose contents change every graph. Graph inputs and trainable parameters keep their address while their content changes, so they are not cached either.
+// Tensors in a compute buffer can be rewritten by the scheduler (for example the per-split input copies of ggml_backend_sched) while keeping their address.
 inline bool is_weight_leaf(const ggml_tensor * t) {
     return t->src[0] == nullptr && !(t->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM)) &&
            !(t->buffer && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
@@ -257,9 +237,7 @@ inline void release_buf(const f32_buf & b) {
     free_f32(b.p);
 }
 
-// Two-node machines read packed weights through two node-local copies: cross-socket traffic on
-// a single shared copy limits weight streaming on short token batches. Each copy is bound to its
-// node with mbind() before any page is touched, so the placement does not depend on the writer.
+// Two-node machines read packed weights through two node-local copies: cross-socket traffic on a single shared copy limits weight streaming on short token batches. Each copy is bound to its node with mbind() before any page is touched, so the placement does not depend on the writer.
 #if defined(__linux__) && defined(SYS_mbind)
 constexpr int EB_MPOL_BIND = 2;
 bool numa_copies_enabled() {
@@ -310,8 +288,7 @@ float * alloc_f32_node(size_t n, int node, size_t * mapped) { (void) node; *mapp
 void free_retired_if_idle() {
     std::vector<f32_buf> dead;
     {
-        // The in-flight check must happen under the cache lock: a call that starts after the check but before the swap
-        // could otherwise still look up a buffer that this thread is about to release.
+        // The in-flight check must happen under the cache lock: a call that starts after the check but before the swap could otherwise still look up a buffer that this thread is about to release.
         std::lock_guard<std::mutex> lock(g_cache_mutex);
         if (g_inflight.load(std::memory_order_acquire) != 0) return;
         dead.swap(g_retired);
@@ -321,8 +298,7 @@ void free_retired_if_idle() {
     }
 }
 
-// Moves every cached weight copy to the retired buffers: the cache keys are weight data addresses, which may be recycled once the weights are
-// gone, so nothing cached so far can be trusted. Buffers a running call may still compute with are released once no call is in flight any more.
+// Moves every cached weight copy to the retired buffers: the cache keys are weight data addresses, which may be recycled once the weights are gone, so nothing cached so far can be trusted. Buffers a running call may still compute with are released once no call is in flight any more.
 // The caller holds g_cache_mutex.
 void drop_weight_caches_locked() {
     for (const auto & e : g_cache) g_retired.push_back({ e.f32, 0 });
@@ -331,6 +307,39 @@ void drop_weight_caches_locked() {
     }
     g_cache.clear();
     g_packed.clear();
+}
+
+// Moves only cached entries whose source weight data lies inside one of the given buffer ranges to retired buffers.
+// The caller holds g_cache_mutex.
+void drop_weight_ranges_locked(const void * const * bases, const size_t * sizes, size_t n_ranges) {
+    auto in_ranges = [&](const void * p) {
+        const uintptr_t addr = (uintptr_t) p;
+        for (size_t r = 0; r < n_ranges; ++r) {
+            const uintptr_t lo = (uintptr_t) bases[r];
+            if (addr >= lo && addr - lo < sizes[r]) return true;
+        }
+        return false;
+    };
+    std::vector<weight_cache_entry> keep_w;
+    keep_w.reserve(g_cache.size());
+    for (const auto & e : g_cache) {
+        if (in_ranges(e.data)) {
+            g_retired.push_back({ e.f32, 0 });
+        } else {
+            keep_w.push_back(e);
+        }
+    }
+    g_cache.swap(keep_w);
+    std::vector<packed_weight_entry> keep_p;
+    keep_p.reserve(g_packed.size());
+    for (const auto & e : g_packed) {
+        if (in_ranges(e.data)) {
+            for (int c = 0; c < e.ncopies; ++c) g_retired.push_back({ e.packed[c], e.mapped[c] });
+        } else {
+            keep_p.push_back(e);
+        }
+    }
+    g_packed.swap(keep_p);
 }
 
 float * lookup_weight_f32(const ggml_tensor * src0) {
@@ -476,9 +485,7 @@ struct ws_header {
 static void eb_fill_uniform(ws_header * h);
 #endif
 
-// Per-master-thread cache of the last fully packed activation matrix. Graph
-// nodes execute in order with a barrier between nodes, so adjacent matmuls
-// sharing src1 can reuse the packed bytes without any extra synchronization.
+// Per-master-thread cache of the last fully packed activation matrix. Graph nodes execute in order with a barrier between nodes, so adjacent matmuls sharing src1 can reuse the packed bytes without any extra synchronization.
 struct act_cache_t {
     uint64_t     epoch = 0;
     const ggml_tensor * tensor = nullptr;
@@ -628,8 +635,7 @@ bool plan_cache_get(int M, int N, int K, int nt, int team, ws_header * h) {
             if (!e.tasks.empty()) {
                 memcpy(h->uniform_tasks, e.tasks.data(), sizeof(eb_task_t) * e.tasks.size());
             }
-            // panel_nsegs/panel_segs hold at most 128 entries and exist only when panel_ok is set (which
-            // requires nablocks <= 128); copy them only then, abis_sock covers all nablocks.
+            // panel_nsegs/panel_segs hold at most 128 entries and exist only when panel_ok is set (which requires nablocks <= 128); copy them only then, abis_sock covers all nablocks.
             const int npanel = e.panel_ok ? (e.nablocks < (int) (sizeof(h->panel_nsegs) / sizeof(h->panel_nsegs[0]))
                                                     ? e.nablocks
                                                     : (int) (sizeof(h->panel_nsegs) / sizeof(h->panel_nsegs[0])))
@@ -682,8 +688,7 @@ void plan_cache_put(int M, int N, int K, int nt, int team, const ws_header * h) 
 bool prepare_driver(ws_header * h, int M, int N, int nt_part, int team_hint) {
     const long fm = N, fn = M;
     h->token_m = M;
-    // The panel/task layout depends on the logical partition thread count (nt_part), not on the
-    // wider physical team executing the graph; the plan cache still keys on both logical and team.
+    // The panel/task layout depends on the logical partition thread count (nt_part), not on the wider physical team executing the graph; the plan cache still keys on both logical and team.
     h->team_hint = nt_part;
     GGML_UNUSED(team_hint);
     h->panel_ok = 0;
@@ -797,9 +802,7 @@ void run_driver_legacy(ws_header * h, const ggml_compute_params * params, int M,
     int * pack_ctr = (int *) &h->pack_ctr;
     int * comp_ctr = (int *) &h->comp_ctr;
     // Task order decides what the workers that run at the same time read (it does not change a single result: every output tile has one owner).
-    // Consecutive tasks either differ in the weight block and share the rows, or the other way round. A packed weight matrix up to the
-    // activation budget stays in the shared cache while all row pieces use it, and the first order is the faster one there. A larger matrix
-    // would be streamed from memory once per row piece in that order, so consecutive tasks then share one weight block instead.
+    // Consecutive tasks either differ in the weight block and share the rows, or the other way round. A packed weight matrix up to the activation budget stays in the shared cache while all row pieces use it, and the first order is the faster one there. A larger matrix would be streamed from memory once per row piece in that order, so consecutive tasks then share one weight block instead.
     const bool share_weight_block = (size_t) N * (size_t) K * sizeof(float) > B_PACK_BUDGET;
     (void) K;
 
@@ -844,9 +847,7 @@ void run_driver_legacy(ws_header * h, const ggml_compute_params * params, int M,
             driver_barrier(params);
         }
 
-        // compute tasks: each task owns one (ablock, row piece) output tile
-        // across all chunks of the group; more tasks than regions gives
-        // finer load balancing while keeping the exact kernel call shapes.
+        // compute tasks: each task owns one (ablock, row piece) output tile across all chunks of the group; more tasks than regions gives finer load balancing while keeping the exact kernel call shapes.
         const int comp_tasks = nablocks * npieces;
         const int comp_end = comp_base + comp_tasks;
         while (next_task(comp_ctr, comp_end, task)) {
@@ -916,52 +917,16 @@ void run_driver_legacy(ws_header * h, const ggml_compute_params * params, int M,
 
 #ifdef GGML_EXACT_BLAS_CUSTOM_SGEMM
 
-// Direct final-chunk ADD epilogue: F points into the ADD output tensor and the other ADD input is at a constant
-// byte offset from the same element in the contiguous output tensor.
+// Direct final-chunk ADD epilogue: F points into the ADD output tensor and the other ADD input is at a constant byte offset from the same element in the contiguous output tensor.
 #define EB_TLS __attribute__((tls_model("initial-exec")))
 static thread_local EB_TLS int  t_epi_add = 0;
 static thread_local EB_TLS long t_epi_delta = 0;
 static thread_local EB_TLS float t_epi_mul = 1.0f;
 
-static inline void eb_copy_f32(float * dst, const float * src, size_t n) {
-#if defined(__AVX2__)
-    size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        const __m256 a = _mm256_loadu_ps(src + i);
-        const __m256 b = _mm256_loadu_ps(src + i + 8);
-        _mm256_storeu_ps(dst + i, a);
-        _mm256_storeu_ps(dst + i + 8, b);
-    }
-    for (; i + 8 <= n; i += 8) {
-        _mm256_storeu_ps(dst + i, _mm256_loadu_ps(src + i));
-    }
-#else
-    size_t i = 0;
-#endif
-    for (; i < n; ++i) dst[i] = src[i];
-}
-
-static inline void eb_zero_f32(float * dst, size_t n) {
-#if defined(__AVX2__)
-    const __m256 z = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(dst + i, z);
-#else
-    size_t i = 0;
-#endif
-    for (; i < n; ++i) dst[i] = 0.0f;
-}
-
 // ---------------------------------------------------------------------------
 // Custom bit-exact executor for the replicated OpenBLAS Haswell sgemm driver.
 //
-// The OpenBLAS Haswell 8x4 kernel computes every output element with one of
-// two fixed accumulation schemes (S: one sequential FMA chain; T: even/odd
-// split over the aligned part of each chunk). The schemes depend only on the
-// driver's (m, kernel-call rows) decomposition, which prepare_driver()
-// reproduces in tasks / groups below. The microkernels therefore preserve the
-// exact FMA order while avoiding OpenBLAS's per-call packing and cache
-// traffic.
+// The OpenBLAS Haswell 8x4 kernel computes every output element with one of two fixed accumulation schemes (S: one sequential FMA chain; T: even/odd split over the aligned part of each chunk). The schemes depend only on the driver's (m, kernel-call rows) decomposition, which prepare_driver() reproduces in tasks / groups below. The microkernels therefore preserve the exact FMA order while avoiding OpenBLAS's per-call packing and cache traffic.
 // ---------------------------------------------------------------------------
 
 static inline __attribute__((always_inline)) __m256 eb_load_w(const float * p) {
@@ -1282,8 +1247,7 @@ static void eb_build_task_rows(long m, long piece_width, bool own, std::vector<e
 // 16 rows starting at h->rb[ab->ci], while all other rows use the S scheme.
 // Splitting each S side into multiples of 6 plus a single remainder chunk keeps
 // 6-row kernel tiles intact; when an ablock owns T rows its interval is one
-// 16-row part (6+6+4). All ablocks get the same number of row parts so the
-// group scheduler can keep a column panel on one thread.
+// 16-row part (6+6+4). All ablocks get the same number of row parts so the group scheduler can keep a column panel on one thread.
 static bool eb_a16_abi_bounds(const ws_header * h, int abi, int nparts, int * out) {
     const ablock_t * ab = &h->ablocks[abi];
     int chunks[32];
@@ -1353,13 +1317,12 @@ static void eb_fill_uniform(ws_header * h) {
                 const int start = (int) pc->start + g.r0;
                 const int rows = g.nr;
                 const uint64_t tm = g.tmask;
-                // rows of an 8-row kernel call are all S; a merged segment is
-                // valid because the arithmetic of a row only depends on tm.
+                // rows of an 8-row kernel call are all S; a merged segment is valid because the arithmetic of a row only depends on tm.
                 if (!segs.empty() && segs.back().abi == abi && segs.back().r0 + segs.back().rows == start &&
                     segs.back().tm == tm) {
                     segs.back().rows += rows;
                 } else {
-                    segs.push_back({ abi, start, rows, tm });
+                    segs.push_back({ abi, start, rows, tm, 0, 0 });
                 }
             }
         }
@@ -1377,9 +1340,7 @@ static void eb_fill_uniform(ws_header * h) {
             h->panel_segs[sg.abi][ns] = { sg.r0, sg.rows, sg.tm };
             h->panel_nsegs[sg.abi] = ns + 1;
         }
-        // More row parts let a core keep its activation rows in L2 while the
-        // same row part runs across the column blocks of a socket; matrices
-        // with few column blocks lose more weight locality than they gain.
+        // More row parts let a core keep its activation rows in L2 while the same row part runs across the column blocks of a socket; matrices with few column blocks lose more weight locality than they gain.
         int rparts = h->nablocks >= 16 ? 4 : 2;
         int cparts = 4;
         bool special_all64 = false;
@@ -1391,8 +1352,7 @@ static void eb_fill_uniform(ws_header * h) {
             if (all64) { rparts = 4; cparts = 2; special_all64 = true; }
         }
         if (!special_all64 && h->nablocks > 0) {
-            // Keep about four 8-column blocks (32 columns) per panel task: this
-            // balances activation rereads, weight-slice cache pressure and task tail.
+            // Keep about four 8-column blocks (32 columns) per panel task: this balances activation rereads, weight-slice cache pressure and task tail.
             const int mb0 = (int) (h->ablocks[0].width / 8);
             if (mb0 > 4 && (mb0 % 4) == 0) {
                 const int cp = mb0 / 4;
@@ -1407,14 +1367,8 @@ static void eb_fill_uniform(ws_header * h) {
         if (ok && rparts <= 64 && cparts <= 64) {
             int rbounds[65];
             int nrp;
-            // For 128-token batches the default split uses six row parts aligned to 6-row kernel
-            // tiles: rows = 24,24,24,20,18,18 (only the fourth part carries the 2-token remainder
-            // and the last part is a full 18 rows). With 8 logical threads the OpenBLAS row pieces
-            // are 8 tokens wide and an owned column block has a 16-row T-scheme piece at rows
-            // h->rb[ab->ci]..h->rb[ab->ci]+16; per-ablock bounds then place that piece in its own
-            // 16-row part (6+6+4) and split each S side into multiples of 6 plus one remainder
-            // chunk (7 parts per ablock), which leaves only the unavoidable 8 remainder rows per
-            // ablock. The group scheduler keeps each weight slice on one thread in both cases.
+            // For 128-token batches the default split uses six row parts aligned to 6-row kernel tiles: rows = 24,24,24,20,18,18 (only the fourth part carries the 2-token remainder and the last part is a full 18 rows). With 8 logical threads the OpenBLAS row pieces are 8 tokens wide and an owned column block has a 16-row T-scheme piece at rows h->rb[ab->ci]..h->rb[ab->ci]+16; per-ablock bounds then place that piece in its own
+            // 16-row part (6+6+4) and split each S side into multiples of 6 plus one remainder chunk (7 parts per ablock), which leaves only the unavoidable 8 remainder rows per ablock. The group scheduler keeps each weight slice on one thread in both cases.
             const bool a16_abi = h->token_m == 128 && h->nablocks > 0 && cparts > 0 && h->team_hint == 8;
             const int need_rparts = a16_abi ? 7 : 6;
             const bool use_r6 = h->token_m == 128 && h->nablocks > 0 && cparts > 0 &&
@@ -1469,11 +1423,7 @@ static void eb_fill_uniform(ws_header * h) {
         if (h->token_m > 256 && (h->team_hint == 8 || h->team_hint == 16) &&
             h->nablocks > 0 && h->npieces > 0 &&
             (long) h->nablocks * (long) h->npieces <= 1024) {
-            // Large batches: split each (ablock, piece) task into row slices so the
-            // dynamic scheduler can balance remainder work and keep each socket's
-            // packed copy local. Slice starts are multiples of 12 rows, which match
-            // the 6+6 kernel-call pattern and never cut a group boundary. Pieces of
-            // at most 96 rows are left on the legacy segment path.
+            // Large batches: split each (ablock, piece) task into row slices so the dynamic scheduler can balance remainder work and keep each socket's packed copy local. Slice starts are multiples of 12 rows, which match the 6+6 kernel-call pattern and never cut a group boundary. Pieces of at most 96 rows are left on the legacy segment path.
             const int base_tasks = h->nablocks * h->npieces;
             const int max_slices = 1024 / base_tasks;
             bool slice_ok = max_slices > 1;
@@ -1506,8 +1456,7 @@ static void eb_fill_uniform(ws_header * h) {
         }
         if (!slice_done) {
         // Split long segments so the task list is fine-grained enough for load balancing:
-        // about 36 rows per task balances the tail wait under background load while keeping
-        // the packed weight slice hot in L1/L2 across the 6-row tiles of a task.
+        // about 36 rows per task balances the tail wait under background load while keeping the packed weight slice hot in L1/L2 across the 6-row tiles of a task.
         const int TASK_ROWS = 36;
         for (const auto & sg : segs) {
             int r0 = sg.r0;
@@ -1539,8 +1488,7 @@ static void eb_fill_uniform(ws_header * h) {
         if (a.b0 != b.b0) return a.b0 < b.b0;
         return a.r0 < b.r0;
     });
-    // Balance column blocks between the two NUMA sockets so each socket reads only its own half of the
-    // packed weight copies, halving the total DRAM weight traffic of a request.
+    // Balance column blocks between the two NUMA sockets so each socket reads only its own half of the packed weight copies, halving the total DRAM weight traffic of a request.
     h->tasks_s0 = 0;
     for (int i = 0; i < h->nablocks && i < 256; ++i) h->abis_sock[i] = 0;
     {
@@ -1566,9 +1514,7 @@ static void eb_fill_uniform(ws_header * h) {
         h->tasks_s0 = (int) split.size();
         for (const auto & t : tasks) if (h->abis_sock[t.abi] == 1) split.push_back(t);
         tasks.swap(split);
-        // Group tasks by row range inside each socket so the cores of one
-        // socket consume the same activation rows together (L2/L3 reuse)
-        // while each socket still reads its own packed weight copy.
+        // Group tasks by row range inside each socket so the cores of one socket consume the same activation rows together (L2/L3 reuse) while each socket still reads its own packed weight copy.
         {
             auto cmp = [h](const eb_task_t & a, const eb_task_t & b) {
                 if (h->panel_ok) {
@@ -1803,8 +1749,7 @@ static inline void eb_glu_store_row(const ws_header * h, long row, long col, int
     ggml_cpu_glu_row_f32(h->glu_op, h->glu_swapped, n, out, x, g);
 }
 
-// Generalized short-batch task: rows [row_start,row_start+row_count) across all
-// panels of one ablock, grouping rows by their original tmask.
+// Generalized short-batch task: rows [row_start,row_start+row_count) across all panels of one ablock, grouping rows by their original tmask.
 template <typename WT>
 static void eb_run_panel_task(const ws_header * h, int abi, int row_start, int row_count, int b0, int nb,
         long N, long K, const float * A_src, float * C, const WT * packed_w) {
@@ -1884,9 +1829,7 @@ static void eb_run_panel_task(const ws_header * h, int abi, int row_start, int r
     }
 }
 
-// Fused gate/up panel task: computes the same output tile for the two matrices that
-// feed a GLU epilogue using half-width column panels, then applies GLU directly on
-// the two resident scratch tiles (the intermediate gate tensor is never written).
+// Fused gate/up panel task: computes the same output tile for the two matrices that feed a GLU epilogue using half-width column panels, then applies GLU directly on the two resident scratch tiles (the intermediate gate tensor is never written).
 static void eb_run_panel_task_pair_glu(const ws_header * h, const ws_header * h1, int abi,
         int row_start, int row_count, int b0, int nb, long N, long K,
         const float * A_src, const float * packed0, const float * packed1) {
@@ -1950,9 +1893,7 @@ static void eb_run_panel_task_pair_glu(const ws_header * h, const ws_header * h1
         t_cscratch0.data(), subw, h1->glu_x_current);
 }
 
-// Uniform-tmask executor: when every row of an ablock uses the same S/T scheme,
-// rows from all original OpenBLAS pieces can be processed together, which
-// removes the per-piece weight reload (important for short token counts).
+// Uniform-tmask executor: when every row of an ablock uses the same S/T scheme, rows from all original OpenBLAS pieces can be processed together, which removes the per-piece weight reload (important for short token counts).
 template <typename WT>
 static void eb_run_uniform_task(const ws_header * h, int abi, int row_start, int row_count, uint64_t tm,
         long N, long K, const float * A_src, float * C, const WT * packed_w) {
@@ -2146,7 +2087,10 @@ static bool eb_pair_compatible(const ws_header * a, const ws_header * b) {
     if (a->n_w_copies != b->n_w_copies) return false;
     if (memcmp(a->chunk_l, b->chunk_l, sizeof(long) * (size_t) a->nchunks) != 0) return false;
     if (memcmp(a->chunk_pl, b->chunk_pl, sizeof(long) * (size_t) a->nchunks) != 0) return false;
-    if (memcmp(a->ablocks, b->ablocks, sizeof(ablock_t) * (size_t) a->nablocks) != 0) return false;
+    for (int i = 0; i < a->nablocks; ++i) {
+        if (a->ablocks[i].ci != b->ablocks[i].ci || a->ablocks[i].is != b->ablocks[i].is ||
+            a->ablocks[i].width != b->ablocks[i].width || a->ablocks[i].prefix_cols != b->ablocks[i].prefix_cols) return false;
+    }
     for (int i = 0; i < a->nablocks; ++i) {
         if (a->panel_nsegs[i] != b->panel_nsegs[i]) return false;
         if (memcmp(a->panel_segs[i], b->panel_segs[i], sizeof(eb_seg_t) * (size_t) a->panel_nsegs[i]) != 0) return false;
@@ -2204,7 +2148,7 @@ template <typename WT>
 void run_driver_custom(ws_header * h, const ggml_compute_params * params, int M, int N, int K,
                 float * A, float * C, const WT * packed_w, float * bbuf,
                 float * act_packed, bool full_layout, bool prepacked) {
-    (void) params; (void) bbuf; (void) act_packed; (void) full_layout; (void) prepacked;
+    (void) M; (void) params; (void) bbuf; (void) act_packed; (void) full_layout; (void) prepacked;
     t_epi_add = h->add_direct;
     t_epi_delta = h->add_delta;
     t_epi_mul = h->scale_active ? h->scale_factor : 1.0f;
@@ -2270,10 +2214,7 @@ void run_driver_custom(ws_header * h, const ggml_compute_params * params, int M,
         return;
     }
     if (h->uniform_ok && h->n_w_copies == 2 && h->tasks_s0 > 0 && h->tasks_s0 < h->uniform_ntasks) {
-        // The task list is split into the two sockets' halves so each socket reads only its own half of the packed
-        // weight copies. Prefer the own half, but drain the other half as well: a team whose threads all run on one
-        // socket (CPU affinity/cpuset) or that woke up on one socket before the others arrived must still finish
-        // every task. Both packed copies hold the same weights, so cross-socket work only costs some locality.
+        // The task list is split into the two sockets' halves so each socket reads only its own half of the packed weight copies. Prefer the own half, but drain the other half as well: a team whose threads all run on one socket (CPU affinity/cpuset) or that woke up on one socket before the others arrived must still finish every task. Both packed copies hold the same weights, so cross-socket work only costs some locality.
         const int n0 = h->tasks_s0;
         const int n1 = h->uniform_ntasks - h->tasks_s0;
         const bool s1 = current_numa_node() == 1;
@@ -2544,8 +2485,7 @@ long verify_replica(int nt) {
     return total_differ;
 }
 
-// True when the replicated driver reproduces cblas_sgemm of the loaded library for `nt` threads. The first call for a thread count runs the
-// comparison: build options that openblas_get_config() does not show (for example GEMM_PREFERED_SIZE, which rounds the thread partition) and
+// True when the replicated driver reproduces cblas_sgemm of the loaded library for `nt` threads. The first call for a thread count runs the comparison: build options that openblas_get_config() does not show (for example GEMM_PREFERED_SIZE, which rounds the thread partition) and
 // MAX_THREADS change the partition, and a mismatch would only be visible in the low bits of every result.
 bool replica_verified(int nt) {
     if (!g_lib.fast_ok || nt < 2 || nt > MAX_PART_THREADS) return false;
@@ -2588,7 +2528,9 @@ void ggml_cpu_exact_blas_backend_notify(int enabled) {
         if (g_enabled_backends > 0) {
             --g_enabled_backends;
         }
-        drop_weight_caches_locked();
+        if (g_enabled_backends == 0) {
+            drop_weight_caches_locked();
+        }
     }
     free_retired_if_idle();
 #else
@@ -2603,6 +2545,20 @@ void ggml_cpu_exact_blas_drop_weights(void) {
         drop_weight_caches_locked();
     }
     free_retired_if_idle();
+#endif
+}
+
+void ggml_cpu_exact_blas_drop_weight_ranges(const void * const * bases, const size_t * sizes, size_t n_ranges) {
+#ifdef GGML_CPU_EXACT_BLAS
+    if (bases && sizes && n_ranges > 0) {
+        {
+            std::lock_guard<std::mutex> lock(g_cache_mutex);
+            drop_weight_ranges_locked(bases, sizes, n_ranges);
+        }
+        free_retired_if_idle();
+    }
+#else
+    GGML_UNUSED(bases); GGML_UNUSED(sizes); GGML_UNUSED(n_ranges);
 #endif
 }
 
@@ -2663,9 +2619,7 @@ size_t ggml_cpu_exact_blas_workspace_size(const struct ggml_tensor * dst) {
 }
 
 
-// Fast-path setup for a plain (no epilogue) model weight matmul that shares src1 with other
-// matmuls. Returns true only when every mutating step is unnecessary and the packed weight is
-// already cached, so several such nodes can be driven from one setup barrier.
+// Fast-path setup for a plain (no epilogue) model weight matmul that shares src1 with other matmuls. Returns true only when every mutating step is unnecessary and the packed weight is already cached, so several such nodes can be driven from one setup barrier.
 static bool eb_setup_plain_fast(const ggml_compute_params * params, ggml_tensor * dst, ggml_tensor * epi, ws_header * h) {
 #ifdef GGML_CPU_EXACT_BLAS
     const ggml_tensor * src0 = dst->src[0];
@@ -2763,8 +2717,7 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
     ws_header * h = eb_header_at(params->wdata, 0);
     float * bbuf = eb_bbuf_after_headers(params->wdata);
 
-    // Multi-plane / broadcast matmuls: reproduce the BLAS backend's per-plane
-    // conversion and cblas_sgemm loop bit-for-bit.
+    // Multi-plane / broadcast matmuls: reproduce the BLAS backend's per-plane conversion and cblas_sgemm loop bit-for-bit.
     if (src0->ne[2] != 1 || src0->ne[3] != 1 ||
         src1->ne[2] != 1 || src1->ne[3] != 1 ||
         dst->ne[2] != 1 || dst->ne[3] != 1) {
@@ -2823,8 +2776,7 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
     // From here on the call reads cached weight copies: it holds one in-flight unit until it ends, see free_retired_if_idle().
     g_inflight.fetch_add(1, std::memory_order_acq_rel);
 
-    // Thread 0 converts a non-f32 weight by itself before the setup barrier in these fallback cases; let the
-    // waiting threads sleep there. Replica preparation only does short lookups/allocations, so it keeps spinning
+    // Thread 0 converts a non-f32 weight by itself before the setup barrier in these fallback cases; let the waiting threads sleep there. Replica preparation only does short lookups/allocations, so it keeps spinning
     // (once per process and thread count the first preparation also runs the comparison with cblas_sgemm).
     const bool setup_converts_on_thread0 =
         src0->type != GGML_TYPE_F32 && (!is_weight_leaf(src0) || !g_lib.fast_ok);
@@ -2878,9 +2830,7 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
         // Small products never reach OpenBLAS's multi-thread driver: the plain cblas_sgemm fallback reproduces them.
         const bool small_product = (double) M * (double) N * (double) K <= SMP_THRESHOLD_MIN * GEMM_MULTITHREAD_THRESHOLD;
         bool plan_ok = false;
-        // Non-leaf contiguous f32 matrices (mean pooling projection) can run the
-        // replicated driver too by packing into a transient buffer each call; this
-        // keeps OpenBLAS's own thread pool asleep.
+        // Non-leaf contiguous f32 matrices (mean pooling projection) can run the replicated driver too by packing into a transient buffer each call; this keeps OpenBLAS's own thread pool asleep.
         const bool temp_nonleaf_ok = !weight_leaf && src0->type == GGML_TYPE_F32 &&
             ggml_is_contiguous(src0) && src0->nb[0] == sizeof(float);
         // A cached packed copy makes any f32 conversion of this call unnecessary.
@@ -2911,8 +2861,7 @@ static void exact_mul_mat_impl(const struct ggml_compute_params * params, struct
                 }
             } else if (plan_ok && temp_nonleaf_ok) {
                 h->nchunks = nchunks;
-                // Thread 0's thread_local vector backs the transient packing; all team
-                // threads write it during pack_weight_tasks before the barrier.
+                // Thread 0's thread_local vector backs the transient packing; all team threads write it during pack_weight_tasks before the barrier.
                 t_temp_packed.resize(eb_packed_floats(h, N, K));
                 h->packed_w = t_temp_packed.data();
                 h->packed_w_hi = nullptr;
